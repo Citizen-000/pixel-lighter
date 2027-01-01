@@ -19,6 +19,8 @@ pub struct NormalArgs {
     pub preset: str = "object"
     /// Height-field gain (0..200). Omit for preset default.
     pub shape_strength: Option<f64> = .None
+    /// Shape scale multiplier: omit or 0 for auto (scales large >128px sprites smoothly; classic 1x for small sprites), 1 to force classic 1x, >1 for explicit scale.
+    pub shape_scale: Option<f64> = .None
     /// Final normal tilt strength (0..300, default 100).
     pub normal_strength: f64 = 100.0
     /// Height-field smoothing passes (0..6). Omit for preset default.
@@ -140,6 +142,8 @@ pub struct PackArgs {
     pub stem: str = ""
     pub preset: str = "object"
     pub shape_strength: Option<f64> = .None
+    /// Shape scale multiplier: omit or 0 for auto, 1 for classic 1x, >1 for explicit scale.
+    pub shape_scale: Option<f64> = .None
     pub normal_strength: f64 = 100.0
     pub smoothing: Option<u32> = .None
     pub facets: Option<f64> = .None
@@ -226,6 +230,7 @@ priv fn make_tool_result(json_text: str, inline_png: Option<Vec<u8>>) -> mcp.Too
 priv fn build_normal_options(
     preset_str: str,
     shape_strength: Option<f64>,
+    shape_scale: Option<f64>,
     normal_strength: f64,
     smoothing: Option<u32>,
     facets: Option<f64>,
@@ -269,6 +274,7 @@ priv fn build_normal_options(
         bg_r
         bg_g
         bg_b
+        shape_scale: match shape_scale { .Some(v) => v, .None => 0.0 }
     }
 }
 
@@ -355,6 +361,7 @@ priv fn exec_normal(args: NormalArgs) -> mcp.Tool.Result needs { std.sys.Fs } fa
     let opts = build_normal_options(
         args.preset,
         args.shape_strength,
+        args.shape_scale,
         args.normal_strength,
         args.smoothing,
         args.facets,
@@ -623,6 +630,7 @@ priv fn exec_pack(args: PackArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails 
     let n_opts = build_normal_options(
         args.preset,
         args.shape_strength,
+        args.shape_scale,
         args.normal_strength,
         args.smoothing,
         args.facets,
@@ -835,7 +843,7 @@ pub fn build_catalog() -> mcp.Catalog fails { lighter.LighterError } {
 /// Create a configured Pixel Lighter MCP session (reusable in both stdio runner and unit tests).
 pub fn create_session() -> mcp.Session fails { lighter.LighterError } {
     let catalog = build_catalog()?
-    let base_cfg = mcp.Session.Config.new("pixel-lighter", "0.1.1")
+    let base_cfg = mcp.Session.Config.new("pixel-lighter", "0.1.2")
     let cfg = mcp.Session.Config {
         server: base_cfg.server
         instructions: .Some(

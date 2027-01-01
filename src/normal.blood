@@ -37,6 +37,12 @@ const FACET_DOT_RANGE: f64 = 0.1
 const DIRECTION_EPSILON: f64 = 0.001
 const SPECKLE_MAX_PIXELS: u64 = 2
 const DEG_TO_RAD: f64 = 0.017453292519943295
+const AUTO_SCALE_THRESHOLD: f64 = 1.5
+const MAX_SHAPE_SCALE: f64 = 32.0
+const SCALED_DOME_ASPECT: f64 = 1.25
+const SCALED_CHAR_STRENGTH_FACTOR: f64 = 0.60
+const SCALED_FULL_CANVAS_BORDER: f64 = 0.85
+const SCALED_EDT_HIST_BINS: u64 = 1024
 
 @derive(Copy)
 priv struct HeightProfile {
@@ -62,6 +68,11 @@ priv fn wrap_angle_deg(angle: f64) -> f64 {
 
 /// Clamp and normalize NormalOptions to valid parameter ranges.
 pub fn normalize_normal_options(opts: NormalOptions) -> NormalOptions {
+    let shape_scale = if opts.shape_scale <= 0.0 {
+        0.0
+    } else {
+        clamp_f64(opts.shape_scale, 1.0, MAX_SHAPE_SCALE)
+    }
     NormalOptions {
         preset: opts.preset
         shape_strength: js_round(clamp_f64(opts.shape_strength, 0.0, 200.0))
@@ -78,6 +89,7 @@ pub fn normalize_normal_options(opts: NormalOptions) -> NormalOptions {
         bg_r: opts.bg_r
         bg_g: opts.bg_g
         bg_b: opts.bg_b
+        shape_scale
         include_continuous: opts.include_continuous
     }
 }
@@ -253,13 +265,399 @@ priv fn in_u64_list(list: [u64], value: u64) -> bool {
     false
 }
 
-/// Generate a faceted normal map and all intermediate geometry buffers.
+/// Fast O(W*H) foreground-masked separable box blur using exact 1D prefix sums.
+priv fn masked_separable_box_blur(
+    src: [f64],
+    fg: [u8],
+    w: u64,
+    h: u64,
+    radius: u64,
+    passes: u32,
+) -> Vec<f64> {
+    let n = w * h
+    if radius == 0 || passes == 0 || n == 0 {
+        return src.to_vec()
+    }
+    let cur = Vec.filled<f64>(n, 0.0)
+    for i in 0u64..n {
+        if fg[i] != 0 {
+            cur[i] = src[i]
+        }
+    }
+    let tmp = Vec.filled<f64>(n, 0.0)
+    let pref_val_x = Vec.filled<f64>(w + 1, 0.0)
+    let pref_cnt_x = Vec.filled<u32>(w + 1, 0)
+    let pref_val_y = Vec.filled<f64>(h + 1, 0.0)
+    let pref_cnt_y = Vec.filled<u32>(h + 1, 0)
+
+    for _pass in 0u32..passes {
+        // Horizontal pass
+        for y in 0u64..h {
+            let row = y * w
+            pref_val_x[0] = 0.0
+            pref_cnt_x[0] = 0
+            for x in 0u64..w {
+                let idx = row + x
+                let is_fg: u32 = if fg[idx] != 0 { 1 } else { 0 }
+                pref_val_x[x + 1] = pref_val_x[x] + (if is_fg != 0 { cur[idx] } else { 0.0 })
+                pref_cnt_x[x + 1] = pref_cnt_x[x] + is_fg
+            }
+            for x in 0u64..w {
+                let idx = row + x
+                if fg[idx] == 0 {
+                    tmp[idx] = 0.0
+                    continue
+                }
+                let lo = if x > radius { x - radius } else { 0u64 }
+                let hi = if x + radius + 1 < w { x + radius + 1 } else { w }
+                let cnt = pref_cnt_x[hi] - pref_cnt_x[lo]
+                tmp[idx] = if cnt > 0 {
+                    (pref_val_x[hi] - pref_val_x[lo]) / cnt.to_f64()
+                } else {
+                    0.0
+                }
+            }
+        }
+        // Vertical pass
+        for x in 0u64..w {
+            pref_val_y[0] = 0.0
+            pref_cnt_y[0] = 0
+            for y in 0u64..h {
+                let idx = y * w + x
+                let is_fg: u32 = if fg[idx] != 0 { 1 } else { 0 }
+                pref_val_y[y + 1] = pref_val_y[y] + (if is_fg != 0 { tmp[idx] } else { 0.0 })
+                pref_cnt_y[y + 1] = pref_cnt_y[y] + is_fg
+            }
+            for y in 0u64..h {
+                let idx = y * w + x
+                if fg[idx] == 0 {
+                    cur[idx] = 0.0
+                    continue
+                }
+                let lo = if y > radius { y - radius } else { 0u64 }
+                let hi = if y + radius + 1 < h { y + radius + 1 } else { h }
+                let cnt = pref_cnt_y[hi] - pref_cnt_y[lo]
+                cur[idx] = if cnt > 0 {
+                    (pref_val_y[hi] - pref_val_y[lo]) / cnt.to_f64()
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// Fast O(N) 95th-percentile Euclidean silhouette thickness via histogram.
+priv fn edt_p95(dist: [f64], fg: [u8], fg_area: u64) -> f64 {
+    if fg_area == 0 {
+        return 8.0
+    }
+    let max_d = 0.0
+    for i in 0u64..dist.len() {
+        if fg[i] != 0 && dist[i] > max_d {
+            max_d = dist[i]
+        }
+    }
+    if max_d <= 1.0 {
+        return max_d
+    }
+    let bins = Vec.filled<u64>(SCALED_EDT_HIST_BINS, 0)
+    let scale = (SCALED_EDT_HIST_BINS - 1).to_f64() / max_d
+    for i in 0u64..dist.len() {
+        if fg[i] == 0 {
+            continue
+        }
+        let b = (dist[i] * scale).to_u64()
+        let bc = if b < SCALED_EDT_HIST_BINS { b } else { SCALED_EDT_HIST_BINS - 1 }
+        bins[bc] += 1
+    }
+    let target = (fg_area.to_f64() * 0.95).to_u64()
+    let acc: u64 = 0
+    for b in 0u64..SCALED_EDT_HIST_BINS {
+        acc += bins[b]
+        if acc >= target {
+            return (b.to_f64() + 0.5) / scale
+        }
+    }
+    max_d
+}
+
+/// Scale-aware cylindrical dome + multi-scale form normal pipeline for large/high-res sprites.
+/// Preserves resolution-invariant curvature across whole sleeves, limbs, torsos, and skirts.
+priv fn generate_scaled_normal_geometry(
+    albedo: PixelBuffer,
+    options: NormalOptions,
+    shape_s: f64,
+) -> NormalGeometry {
+    let w = albedo.width.to_u64()
+    let h = albedo.height.to_u64()
+    let n = w * h
+    let data = albedo.data.view_of()
+
+    // Lightweight foreground & luminance pass (skips unused CIELAB cluster floodfill)
+    let fg = Vec.filled<u8>(n, 0)
+    let lum = Vec.filled<f64>(n, 0.0)
+    let fg_area: u64 = 0
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for i in 0u64..n {
+        let k = i * 4
+        let is_bg_key = options.hide_bg
+            && data[k] == options.bg_r
+            && data[k + 1] == options.bg_g
+            && data[k + 2] == options.bg_b
+        let is_fg = data[k + 3] > 0 && !is_bg_key
+        if is_fg {
+            fg[i] = 1
+        }
+        let lv = pixel_luminance(data, k)
+        lum[i] = lv
+        if is_fg {
+            fg_area += 1
+            if lv < lo { lo = lv }
+            if lv > hi { hi = lv }
+        }
+    }
+
+    let dist = exact_euclidean_distance(w, h, fg.view_of())
+    let thin = Vec.filled<u8>(n, 0)
+    let painted = estimate_painted_light(albedo)
+
+    let influence = options.painted_light_influence / PERCENT
+    let angle_deg = options.painted_light_angle
+    if influence > 0.0 && !options.use_manual_light_angle {
+        if painted is .Some(est) {
+            angle_deg = est.angle
+            let fade = clamp_f64(
+                (est.fit - ESTIMATE_FADE_LOW) / (ESTIMATE_FADE_HIGH - ESTIMATE_FADE_LOW),
+                0.0,
+                1.0,
+            )
+            influence *= fade
+        } else {
+            influence = 0.0
+        }
+    }
+
+    // Detect full-canvas opaque backdrops so flat backgrounds do not pillow inward at canvas borders
+    let b_top: u64 = 0
+    let b_bot: u64 = 0
+    for x in 0u64..w {
+        if fg[x] != 0 { b_top += 1 }
+        if fg[(h - 1) * w + x] != 0 { b_bot += 1 }
+    }
+    let b_left: u64 = 0
+    let b_right: u64 = 0
+    for y in 0u64..h {
+        if fg[y * w] != 0 { b_left += 1 }
+        if fg[y * w + (w - 1)] != 0 { b_right += 1 }
+    }
+    let border_fg = (
+        b_top.to_f64() / w.to_f64()
+        + b_bot.to_f64() / w.to_f64()
+        + b_left.to_f64() / h.to_f64()
+        + b_right.to_f64() / h.to_f64()
+    ) * 0.25
+    let is_full_canvas = border_fg > SCALED_FULL_CANVAS_BORDER
+
+    let profile = height_profile(options.preset)
+    let scale = options.shape_strength / PERCENT
+    let range = hi - lo
+
+    let norm_lum = Vec.filled<f64>(n, 0.0)
+    for i in 0u64..n {
+        if fg[i] == 0 {
+            continue
+        }
+        norm_lum[i] = if range > LUMINANCE_EPSILON {
+            (lum[i] - lo) / range
+        } else {
+            CONSTANT_LUMINANCE
+        }
+    }
+
+    // 1. Scale-invariant dual-band cylindrical dome: z(t) = H * sqrt(t * (2 - t))
+    //    Body band rounds wide torsos/skirts; limb band preserves curvature on thin arms/sleeves.
+    let p95 = edt_p95(dist.view_of(), fg.view_of(), fg_area)
+    let sil_ratio = if is_full_canvas { 0.0 } else { profile.silhouette / 0.65 }
+    let raw_body = profile.cap * shape_s
+    let cap_body = if p95 * 0.95 > raw_body { p95 * 0.95 } else { raw_body }
+    let cap_body_safe = if cap_body > 1.0 { cap_body } else { 1.0 }
+    let raw_limb = profile.cap * shape_s * 0.50
+    let cap_limb = if raw_limb > 4.0 { raw_limb } else { 4.0 }
+
+    let h_scale = sil_ratio * SCALED_DOME_ASPECT * 0.5
+    let body_h = cap_body_safe * h_scale * 0.72
+    let limb_h = cap_limb * h_scale * 0.34
+
+    let convex = Vec.filled<f64>(n, 0.0)
+    if sil_ratio > 0.0 {
+        for i in 0u64..n {
+            if fg[i] == 0 {
+                continue
+            }
+            let d = dist[i]
+            let tb = clamp_f64(d / cap_body_safe, 0.0, 1.0)
+            let tl = clamp_f64(d / cap_limb, 0.0, 1.0)
+            let db = std.f64.sqrt(tb * (2.0 - tb)) * body_h
+            let dl = std.f64.sqrt(tl * (2.0 - tl)) * limb_h
+            convex[i] = db + dl
+        }
+    }
+
+    // 2. Scale-aware separable smoothing for silhouette dome + two-band internal form luminance
+    let r_shape_f = js_round(options.smoothing.to_f64() * shape_s * 0.9)
+    let r_shape = if r_shape_f > 0.0 { r_shape_f.to_u64() } else { 0u64 }
+    let r_broad_f = js_round(shape_s * 2.0)
+    let r_broad = if r_broad_f > 2.0 { r_broad_f.to_u64() } else { 2u64 }
+    let r_fine_f = js_round(shape_s * 0.45)
+    let r_fine = if r_fine_f > 1.0 { r_fine_f.to_u64() } else { 1u64 }
+
+    let convex_s = masked_separable_box_blur(convex.view_of(), fg.view_of(), w, h, r_shape, 3)
+    let lum_eff = profile.luminance * (1.0 - influence) * shape_s
+    let lum_broad = if lum_eff > 0.0 {
+        masked_separable_box_blur(norm_lum.view_of(), fg.view_of(), w, h, r_broad, 3)
+    } else {
+        Vec.filled<f64>(n, 0.0)
+    }
+    let lum_fine = if lum_eff > 0.0 {
+        masked_separable_box_blur(norm_lum.view_of(), fg.view_of(), w, h, r_fine, 2)
+    } else {
+        Vec.filled<f64>(n, 0.0)
+    }
+
+    let field = Vec.filled<f64>(n, 0.0)
+    let w_broad = lum_eff * 0.95
+    let w_fine = lum_eff * 0.28
+    for i in 0u64..n {
+        if fg[i] == 0 {
+            continue
+        }
+        field[i] = convex_s[i] + lum_broad[i] * w_broad + lum_fine[i] * w_fine
+    }
+
+    // 3. Smooth continuous gradient normals + scale-aware painted-light tilt
+    let use_light = influence > 0.0
+    let max_sig_r = js_round(12.0 * shape_s).to_i64()
+    let light_sig = if use_light {
+        painted_light_signal_scaled(w, h, fg.view_of(), fg_area, lum.view_of(), max_sig_r)
+    } else {
+        Vec.filled<f64>(n, 0.0)
+    }
+    let angle_rad = angle_deg * DEG_TO_RAD
+    let light_x = std.f64.cos(angle_rad) * influence * PAINTED_LIGHT_TILT_GAIN
+    let light_y = std.f64.sin(angle_rad) * influence * PAINTED_LIGHT_TILT_GAIN
+
+    let dirs = Vec.filled<f64>(n * 3, 0.0)
+    for i in 0u64..n {
+        if fg[i] == 0 {
+            continue
+        }
+        let v = sample_normal_at(
+            i,
+            w,
+            h,
+            fg.view_of(),
+            field.view_of(),
+            scale,
+            use_light,
+            light_x,
+            light_y,
+            light_sig.view_of(),
+        )
+        dirs[i * 3] = v.x
+        dirs[i * 3 + 1] = v.y
+        dirs[i * 3 + 2] = v.z
+    }
+
+    let continuous_directions: Option<Vec<f64>> = if options.include_continuous {
+        .Some(dirs.clone())
+    } else {
+        .None
+    }
+
+    let is_arch = match options.preset {
+        .Architecture => true
+        _ => false
+    }
+    if is_arch && scale > 0.0 {
+        align_straight_architecture_edges(mut dirs, fg.view_of(), w, h, shape_s, scale)
+    }
+
+    // 4. Encode RGBA normal map (softer 0.60x tilt on big Character sprites to keep faces readable)
+    let out = Vec.filled<u8>(n * 4, 0)
+    let is_char = match options.preset {
+        .Character => true
+        _ => false
+    }
+    let preset_gain = if is_char { SCALED_CHAR_STRENGTH_FACTOR } else { 1.0 }
+    let gain = (options.normal_strength / PERCENT) * preset_gain
+    let y_sign = if options.invert_y { -1.0 } else { 1.0 }
+    for i in 0u64..n {
+        let at = i * 4
+        let vx = if fg[i] != 0 { dirs[i * 3] * gain } else { 0.0 }
+        let vy = if fg[i] != 0 { dirs[i * 3 + 1] * gain } else { 0.0 }
+        let vz = if fg[i] != 0 { dirs[i * 3 + 2] } else { 1.0 }
+        let len = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+        let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
+        out[at] = clamp_u8((vx * inv + 1.0) * NORMAL_CHANNEL_SCALE)
+        out[at + 1] = clamp_u8(((vy * inv) * y_sign + 1.0) * NORMAL_CHANNEL_SCALE)
+        out[at + 2] = clamp_u8((vz * inv + 1.0) * NORMAL_CHANNEL_SCALE)
+        out[at + 3] = data[at + 3]
+    }
+
+    NormalGeometry {
+        normal_map: PixelBuffer { width: albedo.width, height: albedo.height, data: out }
+        directions: dirs
+        continuous_directions
+        height_field: field
+        silhouette_distance: dist
+        thin_outline: thin
+        light_signal: light_sig
+        painted_light: painted
+    }
+}
+
+/// Generate a normal map and all intermediate geometry buffers.
+/// Small classic pixel sprites (raw_scale <= 1.5) run the bit-exact faceted pipeline;
+/// large/high-res sprites automatically scale the cylindrical shape & form shading steps.
 pub fn generate_normal_geometry(
     albedo: PixelBuffer,
     raw_options: NormalOptions,
 ) -> NormalGeometry fails { LighterError } {
     albedo.validate()?
     let options = normalize_normal_options(raw_options)
+
+    // Quick foreground area check to decide auto-scale vs classic 1x pixel-art path
+    let n_pix = albedo.width.to_u64() * albedo.height.to_u64()
+    let data = albedo.data.view_of()
+    let fg_area: u64 = 0
+    for i in 0u64..n_pix {
+        let k = i * 4
+        let is_bg_key = options.hide_bg
+            && data[k] == options.bg_r
+            && data[k + 1] == options.bg_g
+            && data[k + 2] == options.bg_b
+        if data[k + 3] > 0 && !is_bg_key {
+            fg_area += 1
+        }
+    }
+    let raw_scale_auto = std.f64.sqrt(fg_area.to_f64()) / FACET_REFERENCE_SIDE
+    let use_scaled = if options.shape_scale == 0.0 {
+        raw_scale_auto > AUTO_SCALE_THRESHOLD
+    } else {
+        options.shape_scale > 1.0
+    }
+    if use_scaled {
+        let eff_s = if options.shape_scale > 1.0 {
+            options.shape_scale
+        } else {
+            clamp_f64(raw_scale_auto, 1.0, MAX_SHAPE_SCALE)
+        }
+        return generate_scaled_normal_geometry(albedo, options, eff_s)
+    }
+
     let seg = segment_source(
         albedo,
         options.region_mode,

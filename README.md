@@ -35,7 +35,7 @@
 
 ![Pixel Lighter Pure-Blood Native D3D12 GPU Desktop Studio](docs/desktop_app.png)
 
-Download `PixelLighter-v0.1.1-windows-x86_64.exe` (zero-terminal GUI desktop app) or `lighter-v0.1.1-windows-x86_64.exe` (CLI + MCP server) from **[Releases](https://github.com/Citizen-000/pixel-lighter/releases)** (or build locally) and:
+Download `PixelLighter-v0.1.2-windows-x86_64.exe` (zero-terminal GUI desktop app) or `lighter-v0.1.2-windows-x86_64.exe` (CLI + MCP server) from **[Releases](https://github.com/Citizen-000/pixel-lighter/releases)** (or build locally) and:
 - **Double-click `PixelLighter.exe`** to launch the native GPU desktop studio cleanly with zero terminal window and 3 embedded showcase sprites (`Lantern Knight`, `Stone Watchtower`, `Lantern Badge`).
 - **Drag any `.png` onto `PixelLighter.exe`** (or click **Open PNG...** for the native OS file dialog) to inspect & relight your own sprite immediately.
 - Click **Export Pack** to write `_normal.png`, `_mask.png`, `_delit.png`, and `_lit.png` in one click.
@@ -79,6 +79,7 @@ node --experimental-transform-types bench/benchmark.mjs --xprite /path/to/xprite
 Pixel Lighter merges the strongest ideas from two MIT-licensed predecessors into one typed, effect-tracked Blood engine:
 - **[@xprite/lighter](https://github.com/rhinoc/xprite-lighter)** (MIT, rhinoc): perceptual CIELAB ΔE region growth, contour-based painted-light estimation & delighting (4-block spatial holdout), sprite-scale-adaptive faceting, straight architectural wall edge alignment, and `invert_y` (OpenGL `+Y` default for Godot, DirectX `-Y` optional).
 - **[Pixel Art Lighter v3.6.1](https://www.moonfell-rpg.com/pixel-lighter)** (MIT, Red Hat Sprite): interactive normal/light-mask paint-over workflow, 3D Normal Direction Sphere, Magic Wand / Pencil / Marquee selection, Fill Holes, and deterministic `hints.json` surface overrides.
+- **Scale-aware large sprites (`v0.1.2`):** Classic pixel sprites (`<= ~128px`) stay 100% bit-exact, while larger painted/HD sprites automatically engage an exact 2D Euclidean cylindrical dome and multi-scale form shading step (`--shape-scale auto|N`, softer face-safe default tilt on large `Character` sprites) so whole sleeves, torsos, and skirts read as round under dynamic lights.
 
 ---
 

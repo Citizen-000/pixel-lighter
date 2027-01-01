@@ -520,17 +520,30 @@ pub fn painted_light_signal(
     foreground_area: u64,
     lum: [f64],
 ) -> Vec<f64> {
+    painted_light_signal_scaled(width, height, fg, foreground_area, lum, SIGNAL_MAX_RADIUS)
+}
+
+/// Signed luminance relative to a scale-aware surrounding foreground window.
+pub fn painted_light_signal_scaled(
+    width: u64,
+    height: u64,
+    fg: [u8],
+    foreground_area: u64,
+    lum: [f64],
+    max_radius: i64,
+) -> Vec<f64> {
     let n = width * height
     let signal = Vec.filled<f64>(n, 0.0)
     if foreground_area == 0 || n == 0 {
         return signal
     }
 
+    let cap_r = if max_radius < SIGNAL_MIN_RADIUS { SIGNAL_MIN_RADIUS } else { max_radius }
     let raw_r = js_round(std.f64.sqrt(foreground_area.to_f64()) / SIGNAL_RADIUS_SCALE).to_i64()
     let radius = if raw_r < SIGNAL_MIN_RADIUS {
         SIGNAL_MIN_RADIUS
-    } else if raw_r > SIGNAL_MAX_RADIUS {
-        SIGNAL_MAX_RADIUS
+    } else if raw_r > cap_r {
+        cap_r
     } else {
         raw_r
     }

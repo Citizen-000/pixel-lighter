@@ -616,3 +616,132 @@ test "emissive mask and hints preserve glowing pixels untouched by shadow or del
     assert(lit2.data[0] == 0 && lit2.data[1] == 0 && lit2.data[2] == 0)
     assert(lit2.data[4] == 110 && lit2.data[5] == 108 && lit2.data[6] == 104)
 }
+
+test "exact_euclidean_distance matches isotropic Euclidean geometry" {
+    let w: u64 = 17
+    let h: u64 = 17
+    let fg = Vec.filled<u8>(w * h, 0)
+    // Solid disk centered at (8, 8) with radius 6
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let dx = x.to_f64() - 8.0
+            let dy = y.to_f64() - 8.0
+            if dx * dx + dy * dy <= 36.0 {
+                fg[y * w + x] = 1
+            }
+        }
+    }
+    let edt = exact_euclidean_distance(w, h, fg.view_of())
+    // Outside pixels are 0.0
+    assert(edt[0] == 0.0)
+    // Outer boundary pixel (8, 2) has distance 1.0 to (8, 1)
+    assert(std.f64.abs(edt[2 * w + 8] - 1.0) < 0.0001)
+    // Center (8, 8) nearest outside pixel is (8+6, 8+1) -> exact sqrt(37) = 6.08276253...
+    assert(std.f64.abs(edt[8 * w + 8] - std.f64.sqrt(37.0)) < 0.0001)
+    // Verify EVERY pixel against brute-force Euclidean distance to nearest outside/border pixel
+    for y in 0u64..h {
+        for x in 0u64..w {
+            if fg[y * w + x] == 0 {
+                assert(edt[y * w + x] == 0.0)
+                continue
+            }
+            let min_d2 = 1000000.0
+            let xf = x.to_f64()
+            let yf = y.to_f64()
+            for oy in 0u64..h {
+                for ox in 0u64..w {
+                    if fg[oy * w + ox] == 0 {
+                        let ddx = xf - ox.to_f64()
+                        let ddy = yf - oy.to_f64()
+                        let d2 = ddx * ddx + ddy * ddy
+                        if d2 < min_d2 { min_d2 = d2 }
+                    }
+                }
+            }
+            assert(std.f64.abs(edt[y * w + x] - std.f64.sqrt(min_d2)) < 0.000001)
+        }
+    }
+    // Check 4-way symmetry around center
+    assert(std.f64.abs(edt[5 * w + 5] - edt[5 * w + 11]) < 0.0001)
+    assert(std.f64.abs(edt[5 * w + 5] - edt[11 * w + 5]) < 0.0001)
+    assert(std.f64.abs(edt[5 * w + 5] - edt[11 * w + 11]) < 0.0001)
+}
+
+test "large cylindrical sprite auto-scales shape step so sleeves and skirts read as round" {
+    // 256x256 vertical cylinder (radius 60 px, height 220 px -> fg_area ~ 26,400 -> raw_scale ~ 2.54 > 1.5)
+    let w: u64 = 256
+    let h: u64 = 256
+    let bytes = Vec.filled<u8>(w * h * 4, 0)
+    for y in 18u64..238 {
+        for x in 68u64..188 {
+            let at = (y * w + x) * 4
+            bytes[at] = 150
+            bytes[at + 1] = 140
+            bytes[at + 2] = 135
+            bytes[at + 3] = 255
+        }
+    }
+    let src = PixelBuffer { width: 256, height: 256, data: bytes }
+
+    // Default auto-scale (shape_scale: 0.0) on Character (softer face-safe 0.6x tilt) and Object (full tilt)
+    let auto_char_opts = default_normal_options(.Character)
+    let n_char = generate_normal_map(src, auto_char_opts) catch { _ => { assert(false); return } }
+    let n_obj = generate_normal_map(src, default_normal_options(.Object)) catch { _ => { assert(false); return } }
+
+    // Forced 1x classic mode (shape_scale: 1.0) plateaus past 8px
+    let classic_opts = NormalOptions {
+        preset: .Character
+        shape_strength: auto_char_opts.shape_strength
+        smoothing: auto_char_opts.smoothing
+        facets: auto_char_opts.facets
+        shape_scale: 1.0
+    }
+    let n_classic = generate_normal_map(src, classic_opts) catch { _ => { assert(false); return } }
+
+    let interior_total: u64 = 0
+    let char_gt15: u64 = 0
+    let obj_gt15: u64 = 0
+    let classic_gt15: u64 = 0
+    for y in 64u64..192 {
+        for x in 68u64..188 {
+            let at = (y * w + x) * 4
+            interior_total += 1
+            let cz_char = (n_char.data[at + 2].to_f64() / 255.0) * 2.0 - 1.0
+            let cz_obj = (n_obj.data[at + 2].to_f64() / 255.0) * 2.0 - 1.0
+            let cz_1x = (n_classic.data[at + 2].to_f64() / 255.0) * 2.0 - 1.0
+            // cos(15 deg) ~= 0.9659
+            if cz_char < 0.966 { char_gt15 += 1 }
+            if cz_obj < 0.966 { obj_gt15 += 1 }
+            if cz_1x < 0.966 { classic_gt15 += 1 }
+        }
+    }
+    // Auto-scale curves the cylinder smoothly (Object > 50%, softer Character > 20%), far exceeding classic 1x (<20%)
+    assert(obj_gt15 * 100 > interior_total * 50)
+    assert(char_gt15 * 100 > interior_total * 20)
+    assert(char_gt15 < obj_gt15)
+    assert(classic_gt15 * 100 < interior_total * 20)
+
+    // Left flank faces left (R < 128), right flank faces right (R > 128), center spine faces front (~128)
+    let left_at = (128 * w + 84) * 4
+    let mid_at = (128 * w + 128) * 4
+    let right_at = (128 * w + 172) * 4
+    assert(n_char.data[left_at] < 115)
+    assert(n_char.data[right_at] > 141)
+    assert(n_char.data[mid_at] >= 120 && n_char.data[mid_at] <= 136)
+}
+
+test "full-canvas opaque large backdrop suppresses outer border pillowing" {
+    let w: u64 = 128
+    let h: u64 = 128
+    let bytes = Vec.with_capacity<u8>(w * h * 4)
+    for _i in 0u64..(w * h) {
+        push_rgba(mut bytes, 120, 120, 120, 255)
+    }
+    let src = PixelBuffer { width: 128, height: 128, data: bytes }
+    let n = generate_normal_map(src, default_normal_options(.Character)) catch { _ => { assert(false); return } }
+    // Uniform opaque rectangle should stay completely flat (128, 128, 255) everywhere
+    let edge_at = (64 * w + 2) * 4
+    let mid_at = (64 * w + 64) * 4
+    assert(n.data[edge_at] == 128 && n.data[edge_at + 1] == 128 && n.data[edge_at + 2] == 255)
+    assert(n.data[mid_at] == 128 && n.data[mid_at + 1] == 128 && n.data[mid_at + 2] == 255)
+}

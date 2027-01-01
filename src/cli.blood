@@ -77,6 +77,7 @@ Usage:
 Normal options:
   --preset object|character|architecture|terrain   (default: object)
   --shape 0..200            height-field strength
+  --shape-scale auto|N      shape scale factor (auto scales >128px sprites smoothly; 1 forces classic 1x)
   --strength 0..300         final normal tilt strength (default: 100)
   --smooth 0..6             height smoothing passes
   --facets 0..100           facet quantization density
@@ -254,9 +255,10 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
 
     let preset: lighter.Preset = .Object
     let has_shape = false
-    let shape_val = 100.0
+    let shape_val: f64 = 100.0
+    let shape_scale_val: f64 = 0.0
     let has_strength = false
-    let strength_val = 100.0
+    let strength_val: f64 = 100.0
     let has_smooth = false
     let smooth_val: u32 = 3
     let has_facets = false
@@ -350,6 +352,14 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
             if i >= args.len() { fail lighter.LighterError { msg: "missing value for --shape" } }
             shape_val = parse_f64_arg(args[i], "--shape")?
             has_shape = true
+        } else if flag == "--shape-scale" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --shape-scale" } }
+            if std.text.ascii_lower_str(args[i]) == "auto" {
+                shape_scale_val = 0.0
+            } else {
+                shape_scale_val = parse_f64_arg(args[i], "--shape-scale")?
+            }
         } else if flag == "--strength" {
             i += 1
             if i >= args.len() { fail lighter.LighterError { msg: "missing value for --strength" } }
@@ -484,6 +494,7 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
         bg_r
         bg_g
         bg_b
+        shape_scale: shape_scale_val
     }
 
     let base_m = lighter.default_mask_options()

@@ -76,6 +76,11 @@ pub struct NormalOptions {
     pub bg_r: u8 = 0
     pub bg_g: u8 = 0
     pub bg_b: u8 = 0
+    /// Silhouette/shape scale factor: 0.0 (default) auto-scales smoothly when raw_scale > 1.5
+    /// so large/painted sprites (e.g. 500-700px) curve smoothly across whole limbs and garments
+    /// while <=128px classic pixel sprites stay bit-exact; 1.0 forces classic 1x faceted mode;
+    /// >1.0 sets an explicit shape scale multiplier.
+    pub shape_scale: f64 = 0.0
     /// When true, also retains continuous pre-quantization directions in NormalGeometry.
     pub include_continuous: bool = false
 }

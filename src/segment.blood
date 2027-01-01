@@ -313,6 +313,114 @@ pub fn silhouette_distance(seg: SegmentedSource) -> Vec<f64> {
     dist
 }
 
+/// Exact O(W*H) 2D Euclidean distance from transparent pixels or canvas borders (starts at 1.0).
+/// Uses Felzenszwalb-Huttenlocher separable lower envelope of parabolas for isotropic round shapes.
+pub fn exact_euclidean_distance(w: u64, h: u64, fg: [u8]) -> Vec<f64> {
+    let n = w * h
+    let out = Vec.filled<f64>(n, 0.0)
+    if w == 0 || h == 0 {
+        return out
+    }
+    let inf_sq = (w + h + 4).to_f64() * (w + h + 4).to_f64()
+
+    // Pass 1 (vertical): exact squared vertical distance to nearest fg == 0 or canvas top/bottom edge
+    let g = Vec.filled<f64>(n, 0.0)
+    for x in 0u64..w {
+        let d: u64 = 0
+        for y in 0u64..h {
+            let idx = y * w + x
+            if fg[idx] == 0 {
+                d = 0
+                g[idx] = 0.0
+            } else {
+                d += 1
+                g[idx] = (d * d).to_f64()
+            }
+        }
+        let d_dn: u64 = 0
+        for step in 0u64..h {
+            let y = h - 1 - step
+            let idx = y * w + x
+            if fg[idx] == 0 {
+                d_dn = 0
+            } else {
+                d_dn += 1
+                let sq = (d_dn * d_dn).to_f64()
+                if sq < g[idx] {
+                    g[idx] = sq
+                }
+            }
+        }
+    }
+
+    // Pass 2 (horizontal): exact 1D lower envelope with virtual 0.0 sentinels at x = -1 and x = w
+    let m = w + 2
+    let f = Vec.filled<f64>(m, 0.0)
+    let v = Vec.filled<i64>(m, 0)
+    let z = Vec.filled<f64>(m + 1, 0.0)
+
+    for y in 0u64..h {
+        let row_off = y * w
+        f[0] = 0.0
+        for x in 0u64..w {
+            f[x + 1] = g[row_off + x]
+        }
+        f[w + 1] = 0.0
+
+        let k: i64 = 0
+        v[0] = 0
+        z[0] = std.f64.NEG_INFINITY
+        z[1] = std.f64.INFINITY
+
+        for q in 1u64..m {
+            let fq = f[q]
+            if fq >= inf_sq {
+                continue
+            }
+            let qi = q.to_i64()
+            let qf = qi.to_f64()
+            let s = 0.0
+            while true {
+                let vk = v[k.to_u64()]
+                let vf = vk.to_f64()
+                let fvk = f[vk.to_u64()]
+                s = ((fq + qf * qf) - (fvk + vf * vf)) / (2.0 * (qf - vf))
+                if s <= z[k.to_u64()] {
+                    if k == 0 {
+                        break
+                    }
+                    k -= 1
+                } else {
+                    break
+                }
+            }
+            k += 1
+            v[k.to_u64()] = qi
+            z[k.to_u64()] = s
+            z[(k + 1).to_u64()] = std.f64.INFINITY
+        }
+
+        let rk: u64 = 0
+        for x in 0u64..w {
+            let idx = row_off + x
+            if fg[idx] == 0 {
+                out[idx] = 0.0
+                continue
+            }
+            let qf = (x + 1).to_f64()
+            while z[rk + 1] < qf {
+                rk += 1
+            }
+            let vk = v[rk]
+            let dx = qf - vk.to_f64()
+            let d2 = dx * dx + f[vk.to_u64()]
+            out[idx] = std.f64.sqrt(d2)
+        }
+    }
+
+    out
+}
+
 /// Detect dark, thin outline clusters (luminance in bottom 24% and <15% interior pixels).
 pub fn detect_thin_outlines(seg: SegmentedSource) -> Vec<u8> {
     let w = seg.width
