@@ -5,7 +5,7 @@
 /// and Pixel Art Lighter v3.6.1 (MIT, Copyright (c) 2026 Red Hat Sprite).
 Package {
     name: "lighter"
-    version: "0.1.0"
+    version: "0.1.1"
     toolchain: "0.0.30"
     src: "src"
     entry: "lighter.cli.main"

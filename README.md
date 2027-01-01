@@ -35,7 +35,7 @@
 
 ![Pixel Lighter Pure-Blood Native D3D12 GPU Desktop Studio](docs/desktop_app.png)
 
-Download `PixelLighter-v0.1.0-windows-x86_64.exe` (zero-terminal GUI desktop app) or `lighter-v0.1.0-windows-x86_64.exe` (CLI + MCP server) from **[Releases](https://github.com/Citizen-000/pixel-lighter/releases)** (or build locally) and:
+Download `PixelLighter-v0.1.1-windows-x86_64.exe` (zero-terminal GUI desktop app) or `lighter-v0.1.1-windows-x86_64.exe` (CLI + MCP server) from **[Releases](https://github.com/Citizen-000/pixel-lighter/releases)** (or build locally) and:
 - **Double-click `PixelLighter.exe`** to launch the native GPU desktop studio cleanly with zero terminal window and 3 embedded showcase sprites (`Lantern Knight`, `Stone Watchtower`, `Lantern Badge`).
 - **Drag any `.png` onto `PixelLighter.exe`** (or click **Open PNG...** for the native OS file dialog) to inspect & relight your own sprite immediately.
 - Click **Export Pack** to write `_normal.png`, `_mask.png`, `_delit.png`, and `_lit.png` in one click.

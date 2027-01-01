@@ -835,7 +835,7 @@ pub fn build_catalog() -> mcp.Catalog fails { lighter.LighterError } {
 /// Create a configured Pixel Lighter MCP session (reusable in both stdio runner and unit tests).
 pub fn create_session() -> mcp.Session fails { lighter.LighterError } {
     let catalog = build_catalog()?
-    let base_cfg = mcp.Session.Config.new("pixel-lighter", "0.1.0")
+    let base_cfg = mcp.Session.Config.new("pixel-lighter", "0.1.1")
     let cfg = mcp.Session.Config {
         server: base_cfg.server
         instructions: .Some(
