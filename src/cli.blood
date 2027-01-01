@@ -1,0 +1,784 @@
+namespace lighter.cli
+
+@derive(Copy, std.Json)
+priv struct EstimateReport {
+    pub detected: bool
+    pub angle: f64 = 0.0
+    pub fit: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct BenchReport {
+    pub input: str
+    pub width: u32
+    pub height: u32
+    pub preset: lighter.Preset
+    pub iters: u32
+    pub normal_median_ms: f64
+    pub normal_min_ms: f64
+    pub mask_median_ms: f64
+    pub mask_min_ms: f64
+    pub prepare_median_ms: f64
+    pub relight_median_ms: f64
+    pub relight_min_ms: f64
+    pub delight_median_ms: f64
+    pub delight_min_ms: f64
+}
+
+priv fn bench_median_min(mut samples: Vec<f64>) -> (f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0)
+    }
+    std.perf.stats.sort_f64(mut samples)
+    let med = std.perf.stats.median_sorted(samples.view_of())
+    (med, samples[0])
+}
+
+@derive(std.Json)
+priv struct PackReport {
+    pub input: str
+    pub width: u32
+    pub height: u32
+    pub preset: lighter.Preset
+    pub invert_y: bool
+    pub detected_light: bool
+    pub painted_light_angle: f64
+    pub painted_light_fit: f64
+    pub normal_path: str
+    pub mask_path: str
+    pub delit_path: str
+    pub preview_path: str
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { lighter.LighterError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => fail lighter.LighterError { msg: "failed writing stdout" }
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { lighter.LighterError } {
+    let text = """
+Pixel Lighter (Blood 0.0.30) — pixel-art normal maps, light masks, delighting & relighting
+
+Usage:
+  lighter                                     (launches pure-Blood native GPU desktop studio)
+  lighter ui       [in.png] [--preset NAME]   (launches native desktop studio with optional sprite)
+  lighter normal   <in.png> -o <out.png> [options]
+  lighter mask     <in.png> -o <out.png> [options]
+  lighter delight  <in.png> -o <out.png> [--normal n.png] [--angle DEG|auto] [--influence 0..100] [--invert-y]
+  lighter relight  <in.png> -o <out.png> [--normal n.png] [--mask m.png] [--lx X] [--ly Y] [--lz Z] [--brightness N] [--ambient N] [--falloff R] [--color RRGGBB] [--mask-strength N] [--delight-angle DEG|auto] [--delight-influence N] [--invert-y]
+  lighter estimate <in.png>
+  lighter pack     <in.png> --out-dir <dir> [--stem NAME] [normal/mask/light options]
+  lighter bench    <in.png> [--preset object|character|architecture|terrain] [--iters N]
+  lighter mcp      (starts stdio JSON-RPC 2.0 MCP server with all 6 lighter_* tools)
+
+Normal options:
+  --preset object|character|architecture|terrain   (default: object)
+  --shape 0..200            height-field strength
+  --strength 0..300         final normal tilt strength (default: 100)
+  --smooth 0..6             height smoothing passes
+  --facets 0..100           facet quantization density
+  --no-merge                disable outline normal propagation
+  --exact-rgb               exact RGB clusters instead of CIELAB perceptual growth
+  --invert-y                flip green channel (DirectX -Y; default is OpenGL +Y for Godot)
+  --light-angle DEG|auto    painted light azimuth (default: auto)
+  --light-influence 0..100  painted light weighting (default: 60)
+  --bg RRGGBB               key out exact background color
+  --hints <hints.json>      apply saved Moonfell-style normal/mask hints
+
+Mask options:
+  --mask-strength 0..100    (for mask subcommand: --strength 0..100, default: 100)
+  --floor 0..255            darkest light reception (default: 20)
+  --ceiling 0..255          brightest light reception (default: 255)
+  --cavity 0..100           enclosed cavity darkening (default: 35)
+"""
+    write_stdout(text)?
+}
+
+priv fn err_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("lighter error: $msg")
+}
+
+priv fn parse_preset(s: str) -> lighter.Preset fails { lighter.LighterError } {
+    let low = std.text.ascii_lower_str(s)
+    match low {
+        "architecture" | "arch" => .Architecture
+        "character" | "char" => .Character
+        "object" | "obj" => .Object
+        "terrain" => .Terrain
+        _ => fail lighter.LighterError { msg: "unknown preset '$s' (expected architecture, character, object, terrain)" }
+    }
+}
+
+priv fn parse_hex_nibble(b: u8) -> u8 fails { lighter.LighterError } {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    fail lighter.LighterError { msg: "invalid hex digit in color" }
+}
+
+priv fn parse_hex_rgb(raw: str) -> (u8, u8, u8) fails { lighter.LighterError } {
+    let s = if raw.starts_with("#") { raw[1..raw.len()].clone() } else { raw.clone() }
+    if s.len() != 6 {
+        fail lighter.LighterError { msg: "expected 6-digit hex color RRGGBB, got '$raw'" }
+    }
+    let r = (parse_hex_nibble(s.byte(0))? << 4) | parse_hex_nibble(s.byte(1))?
+    let g = (parse_hex_nibble(s.byte(2))? << 4) | parse_hex_nibble(s.byte(3))?
+    let b = (parse_hex_nibble(s.byte(4))? << 4) | parse_hex_nibble(s.byte(5))?
+    (r, g, b)
+}
+
+priv fn parse_f64_arg(s: str, flag: str) -> f64 fails { lighter.LighterError } {
+    std.num.parse_f64(s) catch {
+        _ => fail lighter.LighterError { msg: "invalid number '$s' for $flag" }
+    }
+}
+
+priv fn parse_u32_arg(s: str, flag: str) -> u32 fails { lighter.LighterError } {
+    let v = std.num.parse_u64(s) catch {
+        _ => fail lighter.LighterError { msg: "invalid integer '$s' for $flag" }
+    }
+    v.to_u32()
+}
+
+priv fn load_png(path: str) -> lighter.PixelBuffer needs { std.sys.Fs } fails { lighter.LighterError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => fail lighter.LighterError { msg: "cannot read file '$path'" }
+    }
+    let img = image.decode(bytes.view_of(), image.Caps { max_pixels: lighter.MAX_IMAGE_PIXELS }) catch {
+        _ => fail lighter.LighterError { msg: "cannot decode image '$path'" }
+    }
+    lighter.PixelBuffer { width: img.w, height: img.h, data: img.pixels }
+}
+
+priv fn save_png(path: str, buf: lighter.PixelBuffer) needs { std.sys.Fs } fails { lighter.LighterError } {
+    let encoded = image.png_encode(image.Image { w: buf.width, h: buf.height, pixels: buf.data.clone() }) catch {
+        _ => fail lighter.LighterError { msg: "failed to encode PNG '$path'" }
+    }
+    std.sys.Fs.write(path, encoded) catch {
+        _ => fail lighter.LighterError { msg: "cannot write file '$path'" }
+    }
+}
+
+priv fn load_hints(path: str) -> lighter.HintSet needs { std.sys.Fs } fails { lighter.LighterError } {
+    let txt = std.sys.Fs.read_text(path) catch {
+        _ => fail lighter.LighterError { msg: "cannot read hints '$path'" }
+    }
+    std.json.decode<lighter.HintSet>(txt) catch {
+        _ => fail lighter.LighterError { msg: "invalid JSON in hints '$path'" }
+    }
+}
+
+priv fn file_stem(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
+    let base = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { norm }
+    let dot_pos = base.find(".") catch { std.NotFound {} => return base }
+    base[0..dot_pos].clone()
+}
+
+priv fn is_image_path(arg: str) -> bool {
+    let low = std.text.ascii_lower_str(arg)
+    low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".jpg") || low.ends_with(".jpeg")
+}
+
+priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, ui.desktop.Host } fails { lighter.LighterError } {
+    if args.len() == 0 {
+        let _ = lighter.desktop.run_desktop("", .None, "")?
+        return
+    }
+    let cmd = args[0]
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        print_usage()?
+        return
+    }
+    if cmd == "mcp" {
+        lighter.mcp_server.serve_stdio()?
+        return
+    }
+    if cmd == "ui" || is_image_path(cmd) {
+        let img_path = if is_image_path(cmd) { cmd.clone() } else { "" }
+        let preset_opt: Option<lighter.Preset> = .None
+        let shot_path = ""
+        let idx: u64 = 1
+        while idx < args.len() {
+            let tok = args[idx]
+            if tok == "--preset" {
+                idx += 1
+                if idx >= args.len() { fail lighter.LighterError { msg: "missing value for --preset" } }
+                preset_opt = .Some(parse_preset(args[idx])?)
+            } else if tok == "--screenshot" {
+                idx += 1
+                if idx >= args.len() { fail lighter.LighterError { msg: "missing value for --screenshot" } }
+                shot_path = args[idx].clone()
+            } else if img_path.is_empty() && !tok.starts_with("-") {
+                img_path = tok.clone()
+            } else {
+                fail lighter.LighterError { msg: "unknown flag '$tok' for ui" }
+            }
+            idx += 1
+        }
+        let _ = lighter.desktop.run_desktop(img_path, preset_opt, shot_path)?
+        return
+    }
+    if args.len() < 2 {
+        fail lighter.LighterError { msg: "missing input image path for '$cmd'" }
+    }
+    let input_path = args[1]
+
+    if cmd == "estimate" {
+        let albedo = load_png(input_path)?
+        let report = match lighter.estimate_painted_light(albedo) {
+            .Some(est) => EstimateReport { detected: true, angle: est.angle, fit: est.fit }
+            .None => EstimateReport { detected: false }
+        }
+        let json = std.json.encode(report)
+        write_stdout("$json\n")?
+        return
+    }
+
+    // Parse common & command-specific flags
+    let out_path = ""
+    let out_dir = ""
+    let stem = ""
+    let normal_in = ""
+    let mask_in = ""
+    let hints_path = ""
+
+    let preset: lighter.Preset = .Object
+    let has_shape = false
+    let shape_val = 100.0
+    let has_strength = false
+    let strength_val = 100.0
+    let has_smooth = false
+    let smooth_val: u32 = 3
+    let has_facets = false
+    let facets_val = 35.0
+    let merge_outlines = true
+    let exact_rgb = false
+    let invert_y = false
+    let manual_angle = false
+    let light_angle = 135.0
+    let light_influence = 60.0
+
+    let mask_floor = 20.0
+    let mask_ceiling = 255.0
+    let mask_cavity = 35.0
+    let relight_mask_strength = 100.0
+
+    let hide_bg = false
+    let bg_r: u8 = 0
+    let bg_g: u8 = 0
+    let bg_b: u8 = 0
+
+    let has_lx = false
+    let lx = 0.0
+    let has_ly = false
+    let ly = 0.0
+    let lz = 25.0
+    let brightness = 250.0
+    let ambient = 15.0
+    let falloff = 32.0
+    let col_r: u8 = 255
+    let col_g: u8 = 255
+    let col_b: u8 = 255
+
+    let has_delight_angle = false
+    let delight_auto = false
+    let delight_angle = 135.0
+    let delight_influence = 100.0
+    let bench_iters: u32 = 20
+
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "-o" || flag == "--out" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for $flag" } }
+            out_path = args[i].clone()
+        } else if flag == "--out-dir" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --out-dir" } }
+            out_dir = args[i].clone()
+        } else if flag == "--stem" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --stem" } }
+            stem = args[i].clone()
+        } else if flag == "--normal" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --normal" } }
+            normal_in = args[i].clone()
+        } else if flag == "--mask" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --mask" } }
+            mask_in = args[i].clone()
+        } else if flag == "--hints" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --hints" } }
+            hints_path = args[i].clone()
+        } else if flag == "--preset" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --preset" } }
+            preset = parse_preset(args[i])?
+        } else if flag == "--shape" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --shape" } }
+            shape_val = parse_f64_arg(args[i], "--shape")?
+            has_shape = true
+        } else if flag == "--strength" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --strength" } }
+            strength_val = parse_f64_arg(args[i], "--strength")?
+            has_strength = true
+        } else if flag == "--smooth" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --smooth" } }
+            smooth_val = parse_u32_arg(args[i], "--smooth")?
+            has_smooth = true
+        } else if flag == "--facets" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --facets" } }
+            facets_val = parse_f64_arg(args[i], "--facets")?
+            has_facets = true
+        } else if flag == "--no-merge" {
+            merge_outlines = false
+        } else if flag == "--exact-rgb" {
+            exact_rgb = true
+        } else if flag == "--invert-y" {
+            invert_y = true
+        } else if flag == "--light-angle" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --light-angle" } }
+            if args[i] == "auto" {
+                manual_angle = false
+            } else {
+                manual_angle = true
+                light_angle = parse_f64_arg(args[i], "--light-angle")?
+            }
+        } else if flag == "--light-influence" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --light-influence" } }
+            light_influence = parse_f64_arg(args[i], "--light-influence")?
+        } else if flag == "--floor" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --floor" } }
+            mask_floor = parse_f64_arg(args[i], "--floor")?
+        } else if flag == "--ceiling" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --ceiling" } }
+            mask_ceiling = parse_f64_arg(args[i], "--ceiling")?
+        } else if flag == "--cavity" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --cavity" } }
+            mask_cavity = parse_f64_arg(args[i], "--cavity")?
+        } else if flag == "--mask-strength" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --mask-strength" } }
+            relight_mask_strength = parse_f64_arg(args[i], "--mask-strength")?
+        } else if flag == "--bg" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --bg" } }
+            let (r, g, b) = parse_hex_rgb(args[i])?
+            hide_bg = true
+            bg_r = r
+            bg_g = g
+            bg_b = b
+        } else if flag == "--lx" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --lx" } }
+            lx = parse_f64_arg(args[i], "--lx")?
+            has_lx = true
+        } else if flag == "--ly" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --ly" } }
+            ly = parse_f64_arg(args[i], "--ly")?
+            has_ly = true
+        } else if flag == "--lz" || flag == "--height" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for $flag" } }
+            lz = parse_f64_arg(args[i], flag)?
+        } else if flag == "--brightness" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --brightness" } }
+            brightness = parse_f64_arg(args[i], "--brightness")?
+        } else if flag == "--ambient" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --ambient" } }
+            ambient = parse_f64_arg(args[i], "--ambient")?
+        } else if flag == "--falloff" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --falloff" } }
+            falloff = parse_f64_arg(args[i], "--falloff")?
+        } else if flag == "--color" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --color" } }
+            let (r, g, b) = parse_hex_rgb(args[i])?
+            col_r = r
+            col_g = g
+            col_b = b
+        } else if flag == "--angle" || flag == "--delight-angle" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for $flag" } }
+            if args[i] == "auto" {
+                delight_auto = true
+                has_delight_angle = true
+            } else {
+                delight_auto = false
+                has_delight_angle = true
+                delight_angle = parse_f64_arg(args[i], flag)?
+            }
+        } else if flag == "--influence" || flag == "--delight-influence" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for $flag" } }
+            delight_influence = parse_f64_arg(args[i], flag)?
+        } else if flag == "--iters" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --iters" } }
+            bench_iters = parse_u32_arg(args[i], "--iters")?
+            if bench_iters == 0 { bench_iters = 1 }
+        } else {
+            fail lighter.LighterError { msg: "unknown flag '$flag'" }
+        }
+        i += 1
+    }
+
+    let base_n = lighter.default_normal_options(preset)
+    let n_opts = lighter.NormalOptions {
+        preset
+        shape_strength: if has_shape { shape_val } else { base_n.shape_strength }
+        normal_strength: if has_strength { strength_val } else { 100.0 }
+        smoothing: if has_smooth { smooth_val } else { base_n.smoothing }
+        facets: if has_facets { facets_val } else { base_n.facets }
+        merge_outlines
+        invert_y
+        region_mode: if exact_rgb { .ExactRgb } else { .Perceptual }
+        use_manual_light_angle: manual_angle
+        painted_light_angle: light_angle
+        painted_light_influence: light_influence
+        hide_bg
+        bg_r
+        bg_g
+        bg_b
+    }
+
+    let base_m = lighter.default_mask_options()
+    let m_opts = lighter.MaskOptions {
+        strength: if cmd == "mask" && has_strength { strength_val } else { base_m.strength }
+        floor: mask_floor
+        ceiling: mask_ceiling
+        cavity: mask_cavity
+        region_mode: base_m.region_mode
+        hide_bg
+        bg_r
+        bg_g
+        bg_b
+    }
+
+    let albedo = load_png(input_path)?
+
+    if cmd == "normal" {
+        if out_path.is_empty() { fail lighter.LighterError { msg: "missing -o <out.png>" } }
+        let out_n = lighter.generate_normal_map(albedo, n_opts)?
+        if !hints_path.is_empty() {
+            let hints = load_hints(hints_path)?
+            lighter.apply_normal_hints(mut out_n, hints.normal_groups.view_of(), n_opts.normal_strength, invert_y)?
+        }
+        save_png(out_path, out_n)?
+        return
+    }
+
+    if cmd == "mask" {
+        if out_path.is_empty() { fail lighter.LighterError { msg: "missing -o <out.png>" } }
+        let out_m = lighter.generate_light_mask(albedo, m_opts)?
+        if !hints_path.is_empty() {
+            let hints = load_hints(hints_path)?
+            lighter.apply_mask_hints(mut out_m, hints.mask_groups.view_of())?
+        }
+        save_png(out_path, out_m)?
+        return
+    }
+
+    if cmd == "delight" {
+        if out_path.is_empty() { fail lighter.LighterError { msg: "missing -o <out.png>" } }
+        let normals = if !normal_in.is_empty() {
+            load_png(normal_in)?
+        } else {
+            lighter.generate_normal_map(albedo, n_opts)?
+        }
+        let prep = lighter.prepare_lighting(albedo, .Some(normals), .None)?
+        let use_angle = if has_delight_angle && !delight_auto {
+            delight_angle
+        } else {
+            match lighter.estimate_painted_light(albedo) {
+                .Some(est) => est.angle
+                .None => 135.0
+            }
+        }
+        let use_inf = if !has_delight_angle || delight_auto {
+            match lighter.estimate_painted_light(albedo) {
+                .Some(_) => delight_influence
+                .None => 0.0
+            }
+        } else {
+            delight_influence
+        }
+        let out_d = lighter.remove_painted_light(
+            prep,
+            lighter.Delight { angle: use_angle, influence: use_inf },
+            invert_y,
+        )
+        save_png(out_path, out_d)?
+        return
+    }
+
+    if cmd == "relight" {
+        if out_path.is_empty() { fail lighter.LighterError { msg: "missing -o <out.png>" } }
+        let normals_opt: Option<lighter.PixelBuffer> = if !normal_in.is_empty() {
+            .Some(load_png(normal_in)?)
+        } else {
+            .Some(lighter.generate_normal_map(albedo, n_opts)?)
+        }
+        let mask_opt: Option<lighter.PixelBuffer> = if !mask_in.is_empty() {
+            .Some(load_png(mask_in)?)
+        } else {
+            .None
+        }
+        let d_angle = delight_angle
+        let d_on = has_delight_angle
+        if delight_auto {
+            match lighter.estimate_painted_light(albedo) {
+                .Some(est) => { d_angle = est.angle }
+                .None => { d_on = false }
+            }
+        }
+        let base_l = lighter.default_light_options(albedo.width, albedo.height)
+        let l_opts = lighter.LightOptions {
+            x: if has_lx { lx } else { base_l.x * 0.56 }
+            y: if has_ly { ly } else { base_l.y * 0.44 }
+            height: lz
+            brightness
+            ambient
+            mask_strength: relight_mask_strength
+            falloff_radius: falloff
+            color_r: col_r
+            color_g: col_g
+            color_b: col_b
+            invert_y
+            has_delight: d_on
+            delight_angle: d_angle
+            delight_influence: if d_on { delight_influence } else { 0.0 }
+        }
+        let out_r = lighter.render_lighting(albedo, normals_opt, l_opts, mask_opt)?
+        save_png(out_path, out_r)?
+        return
+    }
+
+    if cmd == "pack" {
+        let dir = if !out_dir.is_empty() { out_dir } else { "." }
+        std.sys.Fs.make_dir_all(dir) catch {
+            _ => fail lighter.LighterError { msg: "cannot create directory '$dir'" }
+        }
+        let base_stem = if !stem.is_empty() { stem } else { file_stem(input_path) }
+        let normal_p = std.path.join(dir, "${base_stem}_normal.png")
+        let mask_p = std.path.join(dir, "${base_stem}_mask.png")
+        let delit_p = std.path.join(dir, "${base_stem}_delit.png")
+        let preview_p = std.path.join(dir, "${base_stem}_preview.png")
+        let meta_p = std.path.join(dir, "${base_stem}_meta.json")
+
+        let geom = lighter.generate_normal_geometry(albedo, n_opts)?
+        let out_n = geom.normal_map
+        let out_m = lighter.generate_light_mask(albedo, m_opts)?
+        if !hints_path.is_empty() {
+            let hints = load_hints(hints_path)?
+            lighter.apply_normal_hints(mut out_n, hints.normal_groups.view_of(), n_opts.normal_strength, invert_y)?
+            lighter.apply_mask_hints(mut out_m, hints.mask_groups.view_of())?
+        }
+
+        let detected = geom.painted_light.is_some()
+        let est_angle = match geom.painted_light {
+            .Some(e) => e.angle
+            .None => 0.0
+        }
+        let est_fit = match geom.painted_light {
+            .Some(e) => e.fit
+            .None => 0.0
+        }
+
+        let prep = lighter.prepare_lighting(
+            albedo,
+            .Some(lighter.PixelBuffer { width: out_n.width, height: out_n.height, data: out_n.data.clone() }),
+            .Some(lighter.PixelBuffer { width: out_m.width, height: out_m.height, data: out_m.data.clone() }),
+        )?
+        let out_d = lighter.remove_painted_light(
+            prep,
+            lighter.Delight { angle: est_angle, influence: if detected { 100.0 } else { 0.0 } },
+            invert_y,
+        )
+        let preview_opts = lighter.LightOptions {
+            x: if has_lx { lx } else { albedo.width.to_f64() * 0.28 }
+            y: if has_ly { ly } else { albedo.height.to_f64() * 0.22 }
+            height: lz
+            brightness
+            ambient
+            mask_strength: relight_mask_strength
+            falloff_radius: if falloff != 32.0 { falloff } else {
+                let diag = std.f64.hypot(albedo.width.to_f64(), albedo.height.to_f64())
+                if diag * 0.6 > 32.0 { diag * 0.6 } else { 32.0 }
+            }
+            color_r: col_r
+            color_g: col_g
+            color_b: col_b
+            invert_y
+            has_delight: detected
+            delight_angle: est_angle
+            delight_influence: if detected { 100.0 } else { 0.0 }
+        }
+        let out_prev = lighter.render_prepared_lighting(prep, preview_opts)
+
+        save_png(normal_p, out_n)?
+        save_png(mask_p, out_m)?
+        save_png(delit_p, out_d)?
+        save_png(preview_p, out_prev)?
+
+        let report = PackReport {
+            input: input_path.clone()
+            width: albedo.width
+            height: albedo.height
+            preset
+            invert_y
+            detected_light: detected
+            painted_light_angle: est_angle
+            painted_light_fit: est_fit
+            normal_path: normal_p
+            mask_path: mask_p
+            delit_path: delit_p
+            preview_path: preview_p
+        }
+        let raw_json = std.json.encode(report)
+        let pretty = std.json.format_pretty(raw_json) catch { std.json.Bad { .. } => raw_json }
+        std.sys.write_text(meta_p, pretty) catch {
+            std.sys.IoError { .. } => fail lighter.LighterError { msg: "cannot write metadata '$meta_p'" }
+        }
+        write_stdout("$pretty\n")?
+        return
+    }
+
+    if cmd == "bench" {
+        let warmup: u64 = 3
+        let iters: u64 = bench_iters.to_u64()
+        let normal_samples = Vec.with_capacity<f64>(iters)
+        let mask_samples = Vec.with_capacity<f64>(iters)
+        let prep_samples = Vec.with_capacity<f64>(iters)
+        let relight_samples = Vec.with_capacity<f64>(iters)
+        let delight_samples = Vec.with_capacity<f64>(iters)
+
+        let last_n = lighter.generate_normal_map(albedo, n_opts)?
+        let last_m = lighter.generate_light_mask(albedo, m_opts)?
+        for _ in 0u64..warmup {
+            last_n = lighter.generate_normal_map(albedo, n_opts)?
+            last_m = lighter.generate_light_mask(albedo, m_opts)?
+        }
+        for _ in 0u64..iters {
+            let t = std.time.Timer.start()
+            last_n = lighter.generate_normal_map(albedo, n_opts)?
+            normal_samples.push(t.elapsed_ns().to_f64() / 1000000.0)
+        }
+        for _ in 0u64..iters {
+            let t = std.time.Timer.start()
+            last_m = lighter.generate_light_mask(albedo, m_opts)?
+            mask_samples.push(t.elapsed_ns().to_f64() / 1000000.0)
+        }
+
+        let n_opt: Option<lighter.PixelBuffer> = .Some(last_n)
+        let m_opt: Option<lighter.PixelBuffer> = .Some(last_m)
+        let prep = lighter.prepare_lighting(albedo, n_opt, m_opt)?
+        for _ in 0u64..iters {
+            let t = std.time.Timer.start()
+            prep = lighter.prepare_lighting(albedo, n_opt, m_opt)?
+            prep_samples.push(t.elapsed_ns().to_f64() / 1000000.0)
+        }
+
+        let base_l = lighter.default_light_options(albedo.width, albedo.height)
+        let l_opts = lighter.LightOptions {
+            x: base_l.x * 0.62
+            y: base_l.y * 0.34
+            height: lz
+            brightness
+            ambient
+            mask_strength: relight_mask_strength
+            falloff_radius: falloff
+            color_r: col_r
+            color_g: col_g
+            color_b: col_b
+            invert_y
+            has_delight: true
+            delight_angle: 135.0
+            delight_influence: 100.0
+        }
+        let d_opts = lighter.Delight { angle: 135.0, influence: 100.0 }
+
+        let sink: u64 = 0
+        for _ in 0u64..warmup {
+            let r = lighter.render_prepared_lighting(prep, l_opts)
+            let d = lighter.remove_painted_light(prep, d_opts, invert_y)
+            sink += r.data.len() + d.data.len()
+        }
+        for _ in 0u64..iters {
+            let t = std.time.Timer.start()
+            let r = lighter.render_prepared_lighting(prep, l_opts)
+            relight_samples.push(t.elapsed_ns().to_f64() / 1000000.0)
+            sink += r.data.len()
+        }
+        for _ in 0u64..iters {
+            let t = std.time.Timer.start()
+            let d = lighter.remove_painted_light(prep, d_opts, invert_y)
+            delight_samples.push(t.elapsed_ns().to_f64() / 1000000.0)
+            sink += d.data.len()
+        }
+        if sink == 0 {
+            fail lighter.LighterError { msg: "benchmark sink unexpectedly zero" }
+        }
+
+        let (n_med, n_min) = bench_median_min(mut normal_samples)
+        let (m_med, m_min) = bench_median_min(mut mask_samples)
+        let (p_med, _) = bench_median_min(mut prep_samples)
+        let (r_med, r_min) = bench_median_min(mut relight_samples)
+        let (d_med, d_min) = bench_median_min(mut delight_samples)
+
+        let report = BenchReport {
+            input: input_path.clone()
+            width: albedo.width
+            height: albedo.height
+            preset
+            iters: bench_iters
+            normal_median_ms: n_med
+            normal_min_ms: n_min
+            mask_median_ms: m_med
+            mask_min_ms: m_min
+            prepare_median_ms: p_med
+            relight_median_ms: r_med
+            relight_min_ms: r_min
+            delight_median_ms: d_med
+            delight_min_ms: d_min
+        }
+        let raw_json = std.json.encode(report)
+        let pretty = std.json.format_pretty(raw_json) catch { std.json.Bad { .. } => raw_json }
+        write_stdout("$pretty\n")?
+        return
+    }
+
+    fail lighter.LighterError { msg: "unknown subcommand '$cmd' (run 'lighter help')" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        run_cli(args.view_of()) catch {
+            lighter.LighterError { msg } => {
+                err_line(msg)
+                return 1
+            }
+        }
+        0
+    }
+}

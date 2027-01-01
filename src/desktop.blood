@@ -1,0 +1,1026 @@
+/// Pure-Blood native GPU desktop studio (`pkg/ui` — D3D12/Win32, Metal/macOS, Vulkan/Linux).
+/// Zero Electron, zero Chromium, zero Python, zero external DLLs.
+namespace lighter.desktop
+
+const WIN_W: f32 = 1140.0
+const WIN_H: f32 = 720.0
+const SIDEBAR_W: f32 = 328.0
+const SLIDER_W: f32 = 276.0
+const MAX_STAGE_PX: u32 = 464
+
+// Blood Crimson palette
+const C_BG: u32 = 0x100B0Eu32
+const C_PANEL: u32 = 0x171015u32
+const C_CARD: u32 = 0x1E151Bu32
+const C_STAGE: u32 = 0x0B080Au32
+const C_ELEV: u32 = 0x261A22u32
+const C_ELEV_HOVER: u32 = 0x32222Cu32
+const C_BORDER: u32 = 0x3D2630u32
+const C_BORDER_HI: u32 = 0x6E394Au32
+const C_TEXT: u32 = 0xF5ECF0u32
+const C_MUTED: u32 = 0xA8909Bu32
+const C_CRIMSON: u32 = 0xE53948u32
+const C_CRIMSON_HI: u32 = 0xFF5263u32
+const C_CRIMSON_DIM: u32 = 0x3B1620u32
+const C_EMBER: u32 = 0xFFB85Cu32
+const C_WHITE: u32 = 0xFFFFFFu32
+
+@derive(Copy, Eq)
+pub enum ViewMode {
+    Lit
+    Albedo
+    Normal
+    Mask
+    Delit
+}
+
+@derive(Copy, Eq)
+priv enum Msg {
+    SelectView { mode: ViewMode }
+    LoadSample { idx: u8 }
+    OpenFile
+    ExportPack
+    SetLight { rx: f32, ry: f32 }
+    CenterLight
+    SetLightColor { r: u8, g: u8, b: u8 }
+    SetLz { v: f32 }
+    SetFalloff { v: f32 }
+    SetBrightness { v: f32 }
+    SetAmbient { v: f32 }
+    SetMaskMix { v: f32 }
+    ToggleDelight
+    ToggleInvertY
+    SetPreset { preset: lighter.Preset }
+    SetShape { v: f32 }
+    SetNormalStrength { v: f32 }
+    SetFacets { v: f32 }
+    SetSmooth { v: u32 }
+    ScreenshotTick
+}
+
+priv struct StudioState {
+    sprite_name: str
+    source_path: str
+    status: str
+    active_sample: u8
+    albedo: lighter.PixelBuffer
+    normal: lighter.PixelBuffer
+    mask: lighter.PixelBuffer
+    prepared: lighter.PreparedLighting
+    delit: lighter.PixelBuffer
+    lit: lighter.PixelBuffer
+    detected_light: bool
+    est_angle: f64
+    est_fit: f64
+    view_mode: ViewMode
+    preset: lighter.Preset
+    shape_strength: f64
+    normal_strength: f64
+    smoothing: u32
+    facets: f64
+    invert_y: bool
+    lx: f64
+    ly: f64
+    lz: f64
+    falloff: f64
+    brightness: f64
+    ambient: f64
+    mask_strength: f64
+    delight_on: bool
+    col_r: u8
+    col_g: u8
+    col_b: u8
+    normal_ms: f64
+    relight_ms: f64
+    tex_id: ui.ImageId
+    icon_id: ui.ImageId
+    disp_w: u32
+    disp_h: u32
+    disp_zoom: u32
+    disp_rgba: Vec<u8>
+    tex_dirty: bool
+    icon_rgba: Vec<u8>
+    icon_w: u32
+    icon_h: u32
+    screenshot_path: str
+    screenshot_frames: u32
+    screenshot_done: bool
+}
+
+priv fn col(rgb: u32, a: f32 = 1.0) -> ui.Color {
+    ui.Color.from_rgb(rgb, a)
+}
+
+priv fn decode_embedded_png(b64: str) -> lighter.PixelBuffer fails { lighter.LighterError } {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+        std.Malformed { .. } => fail lighter.LighterError { msg: "corrupt embedded sample base64" }
+    }
+    let img = image.decode(raw.view_of(), image.Caps { max_pixels: lighter.MAX_IMAGE_PIXELS }) catch {
+        _ => fail lighter.LighterError { msg: "corrupt embedded sample PNG" }
+    }
+    lighter.PixelBuffer { width: img.w, height: img.h, data: img.pixels }
+}
+
+priv fn load_png_disk(path: str) -> lighter.PixelBuffer needs { std.sys.Fs } fails { lighter.LighterError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail lighter.LighterError { msg: "cannot read '$path'" }
+    }
+    let img = image.decode(bytes.view_of(), image.Caps { max_pixels: lighter.MAX_IMAGE_PIXELS }) catch {
+        _ => fail lighter.LighterError { msg: "cannot decode PNG '$path'" }
+    }
+    lighter.PixelBuffer { width: img.w, height: img.h, data: img.pixels }
+}
+
+priv fn save_png_disk(path: str, buf: lighter.PixelBuffer) needs { std.sys.Fs } fails { lighter.LighterError } {
+    let encoded = image.png_encode(image.Image { w: buf.width, h: buf.height, pixels: buf.data.clone() }) catch {
+        _ => fail lighter.LighterError { msg: "cannot encode PNG '$path'" }
+    }
+    std.sys.Fs.write(path, encoded) catch {
+        std.sys.IoError { .. } => fail lighter.LighterError { msg: "cannot write '$path'" }
+    }
+}
+
+priv fn stem_of_path(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
+    let base = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { norm }
+    let dot_pos = base.find(".") catch { std.NotFound {} => return base }
+    base[0..dot_pos].clone()
+}
+
+priv fn format_tenths(v: f64) -> str {
+    let scaled = std.f64.floor(v * 10.0 + 0.5).to_i64()
+    let whole = scaled / 10
+    let frac = if scaled < 0 { -(scaled % 10) } else { scaled % 10 }
+    "${whole}.${frac}"
+}
+
+priv fn format_hundredths(v: f64) -> str {
+    let scaled = std.f64.floor(v * 100.0 + 0.5).to_i64()
+    let whole = scaled / 100
+    let frac = if scaled < 0 { -(scaled % 100) } else { scaled % 100 }
+    if frac < 10 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn pick_zoom(w: u32, h: u32) -> u32 {
+    let max_dim = if w > h { w } else { h }
+    if max_dim == 0 { return 1 }
+    let z = MAX_STAGE_PX / max_dim
+    if z < 1 { 1 } else if z > 8 { 8 } else { z }
+}
+
+/// Composite crisp integer-scaled nearest-neighbor RGBA over a dark crimson checkerboard,
+/// with a glowing point-light reticle in Lit view.
+priv fn build_display_rgba(s: StudioState) -> (u32, u32, u32, Vec<u8>) {
+    let src = match s.view_mode {
+        .Lit => s.lit.data.view_of()
+        .Albedo => s.albedo.data.view_of()
+        .Normal => s.normal.data.view_of()
+        .Mask => s.mask.data.view_of()
+        .Delit => s.delit.data.view_of()
+    }
+    let sw = s.albedo.width
+    let sh = s.albedo.height
+    let z = pick_zoom(sw, sh)
+    let dw = sw * z
+    let dh = sh * z
+    let dw64 = dw.to_u64()
+    let dh64 = dh.to_u64()
+    let sw64 = sw.to_u64()
+    let z64 = z.to_u64()
+    let out = Vec.filled<u8>(dw64 * dh64 * 4, 255)
+
+    for dy in 0u64..dh64 {
+        let sy = dy / z64
+        let chk_y = (dy / 12) & 1
+        let row_d = dy * dw64
+        let row_s = sy * sw64
+        for dx in 0u64..dw64 {
+            let sx = dx / z64
+            let si = (row_s + sx) * 4
+            let di = (row_d + dx) * 4
+            let a = src[si + 3].to_u64()
+            let checker = ((dx / 12) & 1) ^ chk_y
+            let bg_r: u64 = if checker == 0 { 28 } else { 36 }
+            let bg_g: u64 = if checker == 0 { 20 } else { 26 }
+            let bg_b: u64 = if checker == 0 { 25 } else { 33 }
+            if a == 255 {
+                out[di] = src[si]
+                out[di + 1] = src[si + 1]
+                out[di + 2] = src[si + 2]
+                out[di + 3] = 255
+            } else if a == 0 {
+                out[di] = bg_r.to_u8()
+                out[di + 1] = bg_g.to_u8()
+                out[di + 2] = bg_b.to_u8()
+                out[di + 3] = 255
+            } else {
+                let inv = 255 - a
+                out[di] = ((src[si].to_u64() * a + bg_r * inv) / 255).to_u8()
+                out[di + 1] = ((src[si + 1].to_u64() * a + bg_g * inv) / 255).to_u8()
+                out[di + 2] = ((src[si + 2].to_u64() * a + bg_b * inv) / 255).to_u8()
+                out[di + 3] = 255
+            }
+        }
+    }
+
+    // Draw glowing light reticle when viewing Lit mode
+    if s.view_mode == .Lit {
+        let cx = std.f64.floor(s.lx * z.to_f64() + 0.5).to_i64()
+        let cy = std.f64.floor(s.ly * z.to_f64() + 0.5).to_i64()
+        let dw_i = dw.to_i64()
+        let dh_i = dh.to_i64()
+        let y0 = if cy - 11 < 0 { 0i64 } else { cy - 11 }
+        let y1 = if cy + 11 >= dh_i { dh_i - 1 } else { cy + 11 }
+        let x0 = if cx - 11 < 0 { 0i64 } else { cx - 11 }
+        let x1 = if cx + 11 >= dw_i { dw_i - 1 } else { cx + 11 }
+        let py = y0
+        while py <= y1 {
+            let px = x0
+            while px <= x1 {
+                let ddx = (px - cx).to_f64()
+                let ddy = (py - cy).to_f64()
+                let dist = std.f64.sqrt(ddx * ddx + ddy * ddy)
+                let idx = (py.to_u64() * dw64 + px.to_u64()) * 4
+                if dist <= 3.6 {
+                    out[idx] = s.col_r
+                    out[idx + 1] = s.col_g
+                    out[idx + 2] = s.col_b
+                } else if dist >= 7.0 && dist <= 9.2 {
+                    out[idx] = 255
+                    out[idx + 1] = 82
+                    out[idx + 2] = 99
+                } else if dist >= 9.2 && dist <= 10.6 {
+                    out[idx] = 16
+                    out[idx + 1] = 11
+                    out[idx + 2] = 14
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+
+    (dw, dh, z, out)
+}
+
+priv fn refresh_display(mut s: StudioState) {
+    let (dw, dh, z, rgba) = build_display_rgba(s)
+    s.disp_w = dw
+    s.disp_h = dh
+    s.disp_zoom = z
+    s.disp_rgba = move rgba
+    s.tex_dirty = true
+}
+
+priv fn recompute_relight(mut s: StudioState) needs { std.sys.Clock } {
+    let t = std.time.Timer.start()
+    let l_opts = lighter.LightOptions {
+        x: s.lx
+        y: s.ly
+        height: s.lz
+        brightness: s.brightness
+        ambient: s.ambient
+        mask_strength: s.mask_strength
+        falloff_radius: s.falloff
+        color_r: s.col_r
+        color_g: s.col_g
+        color_b: s.col_b
+        invert_y: s.invert_y
+        has_delight: s.delight_on && s.detected_light
+        delight_angle: s.est_angle
+        delight_influence: if s.delight_on && s.detected_light { 100.0 } else { 0.0 }
+    }
+    s.lit = lighter.render_prepared_lighting(s.prepared, l_opts)
+    s.relight_ms = t.elapsed_ns().to_f64() / 1000000.0
+    refresh_display(mut s)
+}
+
+priv fn rebuild_maps(mut s: StudioState) needs { std.sys.Clock } {
+    let n_opts = lighter.NormalOptions {
+        preset: s.preset
+        shape_strength: s.shape_strength
+        normal_strength: s.normal_strength
+        smoothing: s.smoothing
+        facets: s.facets
+        merge_outlines: true
+        invert_y: s.invert_y
+        region_mode: .Perceptual
+        use_manual_light_angle: false
+        painted_light_angle: 135.0
+        painted_light_influence: 60.0
+    }
+    let t0 = std.time.Timer.start()
+    let geom = lighter.generate_normal_geometry(s.albedo, n_opts) catch {
+        lighter.LighterError { msg } => {
+            s.status = "Error: $msg"
+            return
+        }
+    }
+    s.normal_ms = t0.elapsed_ns().to_f64() / 1000000.0
+    s.normal = geom.normal_map
+    match geom.painted_light {
+        .Some(est) => {
+            s.detected_light = true
+            s.est_angle = est.angle
+            s.est_fit = est.fit
+        }
+        .None => {
+            s.detected_light = false
+            s.est_angle = 135.0
+            s.est_fit = 0.0
+        }
+    }
+    s.mask = lighter.generate_light_mask(s.albedo, lighter.default_mask_options()) catch {
+        lighter.LighterError { .. } => s.mask.clone()
+    }
+    let prep = lighter.prepare_lighting(
+        s.albedo,
+        .Some(s.normal.clone()),
+        .Some(s.mask.clone()),
+    ) catch {
+        lighter.LighterError { msg } => {
+            s.status = "Error: $msg"
+            return
+        }
+    }
+    s.delit = lighter.remove_painted_light(
+        prep,
+        lighter.Delight {
+            angle: s.est_angle
+            influence: if s.detected_light { 100.0 } else { 0.0 }
+        },
+        s.invert_y,
+    )
+    s.prepared = move prep
+    recompute_relight(mut s)
+}
+
+priv fn apply_preset_defaults(mut s: StudioState, preset: lighter.Preset) {
+    let base = lighter.default_normal_options(preset)
+    s.preset = preset
+    s.shape_strength = base.shape_strength
+    s.smoothing = base.smoothing
+    s.facets = base.facets
+}
+
+priv fn load_albedo_into(
+    mut s: StudioState,
+    move albedo: lighter.PixelBuffer,
+    name: str,
+    path: str,
+    sample_idx: u8,
+    preset: lighter.Preset,
+) needs { std.sys.Clock } {
+    let w = albedo.width.to_f64()
+    let h = albedo.height.to_f64()
+    let diag = std.f64.hypot(w, h)
+    s.sprite_name = name.clone()
+    s.source_path = path.clone()
+    s.active_sample = sample_idx
+    s.albedo = move albedo
+    s.lx = w * 0.27
+    s.ly = h * 0.25
+    s.falloff = if diag * 0.9 > 64.0 { diag * 0.9 } else { 64.0 }
+    apply_preset_defaults(mut s, preset)
+    rebuild_maps(mut s)
+    s.status = "Drag on the sprite to relight in real time"
+}
+
+priv fn load_builtin_sample(mut s: StudioState, idx: u8) needs { std.sys.Clock } {
+    let (b64, name, preset) = if idx == 1 {
+        (SAMPLE_TOWER_B64, "watchtower.png", lighter.Preset.Architecture)
+    } else if idx == 2 {
+        (SAMPLE_BADGE_B64, "lantern_badge.png", lighter.Preset.Object)
+    } else {
+        (SAMPLE_KNIGHT_B64, "lantern_knight.png", lighter.Preset.Character)
+    }
+    let buf = decode_embedded_png(b64) catch {
+        lighter.LighterError { msg } => {
+            s.status = "Sample decode failed: $msg"
+            return
+        }
+    }
+    load_albedo_into(mut s, move buf, name, "", idx, preset)
+}
+
+/// Native OS Open PNG dialog via Blood's `ui.desktop` (Win32 IFileOpenDialog / macOS NSOpenPanel).
+priv fn pick_png_dialog() -> Option<str> needs { ui.desktop.Host } {
+    let exts: Vec<str> = []
+    exts.push("png")
+    exts.push("webp")
+    exts.push("jpg")
+    exts.push("jpeg")
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Open Pixel Art Sprite")
+        prompt: .Some("Open")
+        can_choose_files: true
+        can_choose_directories: false
+        allows_multiple: false
+        allowed_extensions: move exts
+    }
+    let picked = ui.desktop.open_files(opts) catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => return .None
+    }
+    match move picked {
+        .Some(paths) => if paths.len() > 0 { .Some(paths[0].clone()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn export_current_pack(mut s: StudioState) needs { std.sys.Fs } {
+    let out_dir = if !s.source_path.is_empty() {
+        std.path.parent(s.source_path) catch { std.NotFound {} => "pixel_lighter_out" }
+    } else {
+        "pixel_lighter_out"
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => {
+            s.status = "Export failed: cannot create '$out_dir'"
+            return
+        }
+    }
+    let stem = stem_of_path(s.sprite_name)
+    let p_n = std.path.join(out_dir, "${stem}_normal.png")
+    let p_m = std.path.join(out_dir, "${stem}_mask.png")
+    let p_d = std.path.join(out_dir, "${stem}_delit.png")
+    let p_l = std.path.join(out_dir, "${stem}_lit.png")
+
+    let ok_n = try save_png_disk(p_n, s.normal)
+    let ok_m = try save_png_disk(p_m, s.mask)
+    let ok_d = try save_png_disk(p_d, s.delit)
+    let ok_l = try save_png_disk(p_l, s.lit)
+    if ok_n.is_ok() && ok_m.is_ok() && ok_d.is_ok() && ok_l.is_ok() {
+        s.status = "Exported 4 PNGs -> $out_dir/${stem}_*.png"
+    } else {
+        s.status = "Export failed writing to $out_dir"
+    }
+}
+
+priv fn draw_pill_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    primary: bool,
+    move msg: Msg,
+) {
+    let bg = if primary {
+        col(C_CRIMSON)
+    } else if active {
+        col(C_CRIMSON_DIM)
+    } else {
+        col(C_ELEV)
+    }
+    let hbg = if primary {
+        col(C_CRIMSON_HI)
+    } else if active {
+        col(0x4E1B28u32)
+    } else {
+        col(C_ELEV_HOVER)
+    }
+    let bdr = if primary || active { col(C_CRIMSON) } else { col(C_BORDER) }
+    let txt_c = if primary {
+        col(C_WHITE)
+    } else if active {
+        col(0xFF8A96u32)
+    } else {
+        col(C_TEXT)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hbg)
+        pressed_bg: .Some(col(C_CRIMSON))
+        border: .Some(bdr)
+        hover_border: .Some(col(C_CRIMSON_HI))
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(txt_c)
+        font: ui.Font.aligned(12.0, if primary || active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+priv fn draw_swatch(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    rgb: u32,
+    active: bool,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { col(C_CRIMSON_DIM) } else { col(C_ELEV) })
+        hover_bg: .Some(col(C_ELEV_HOVER))
+        border: .Some(if active { col(C_CRIMSON) } else { col(C_BORDER) })
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(7.0, 4.0)
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(col(rgb))
+        radius: 5.0
+        border: .Some(col(C_WHITE, 0.3))
+        border_w: 1.0
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(if active { col(C_WHITE) } else { col(C_TEXT) })
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.SetLightColor { r, g, b })
+        v.row("dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_st }) { mut _v => {} }
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+priv fn draw_crimson_slider(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value_str: str,
+    val: f64,
+    lo: f64,
+    hi: f64,
+    make_msg: |f32| -> Msg,
+) {
+    let ratio_f64 = lighter.clamp_f64((val - lo) / (hi - lo), 0.0, 1.0)
+    let fill_w = (SLIDER_W * ratio_f64.to_f32())
+    let fill_clamped = if fill_w < 6.0 { 6.0 } else if fill_w > SLIDER_W { SLIDER_W } else { fill_w }
+    let lbl_st = v.style(ui.Style {
+        color: .Some(col(0xDECED6u32))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(col(C_CRIMSON_HI))
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+    })
+    let track_st = v.style(ui.Style {
+        bg: .Some(col(0x2A1D25u32))
+        border: .Some(col(C_BORDER))
+        border_w: 1.0
+        radius: 4.0
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(col(C_CRIMSON))
+        radius: 3.0
+    })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("l", label, lbl_st)
+            v.text("v", value_str, val_st)
+        }
+        v.row("track", ui.Box { w: .Fixed { pt: SLIDER_W }, h: .Fixed { pt: 14.0 }, align: .Center, style: track_st }) { mut v =>
+            v.on_drag { ev =>
+                let mapped = (lo + (hi - lo) * ev.ratio_x().to_f64()).to_f32()
+                .Some(make_msg(mapped))
+            }
+            v.row("fill", ui.Box { w: .Fixed { pt: fill_clamped }, h: .Fixed { pt: 12.0 }, style: fill_st }) { mut _v => {} }
+        }
+    }
+}
+
+priv fn draw_studio(s: StudioState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(col(C_BG)) })
+    let header_st = v.style(ui.Style {
+        bg: .Some(col(C_PANEL))
+        border: .Some(col(C_BORDER))
+        border_w: 1.0
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(col(C_CRIMSON_DIM))
+        border: .Some(col(C_CRIMSON))
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let badge_txt = v.style(ui.Style {
+        color: .Some(col(C_CRIMSON_HI))
+        font: ui.Font.sized(10.5, ui.FACE_MONO)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(col(C_TEXT))
+        font: ui.Font.sized(14.0, ui.FACE_BOLD)
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(col(C_MUTED))
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let sec_title_st = v.style(ui.Style {
+        color: .Some(col(C_EMBER))
+        font: ui.Font.sized(10.5, ui.FACE_BOLD)
+    })
+    let stage_st = v.style(ui.Style {
+        bg: .Some(col(C_STAGE))
+        pad: ui.Insets.all(14.0)
+    })
+    let toolbar_st = v.style(ui.Style {
+        bg: .Some(col(C_PANEL))
+        border: .Some(col(C_BORDER))
+        border_w: 1.0
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let frame_st = v.style(ui.Style {
+        bg: .Some(col(0x160F14u32))
+        border: .Some(col(C_BORDER_HI))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(8.0)
+    })
+    let side_st = v.style(ui.Style {
+        bg: .Some(col(C_PANEL))
+        border: .Some(col(C_BORDER))
+        border_w: 1.0
+        pad: ui.Insets.all(12.0)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col(C_CARD))
+        border: .Some(col(C_BORDER))
+        border_w: 1.0
+        radius: 7.0
+        pad: ui.Insets.all(11.0)
+    })
+    let footer_st = v.style(ui.Style {
+        bg: .Some(col(C_PANEL))
+        border: .Some(col(C_BORDER))
+        border_w: 1.0
+        pad: ui.Insets.xy(14.0, 6.0)
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // HEADER BAR
+        v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 10.0, align: .Center, justify: .SpaceBetween, style: header_st }) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                if s.icon_id.raw != 0u32 {
+                    v.image("app_icon", ui.Size.new(28.0, 28.0), s.icon_id)
+                }
+                v.text("brand_title", "PIXEL LIGHTER", title_st)
+                v.row("badge", ui.Box { w: .Hug, h: .Hug, style: badge_st }) { mut v =>
+                    v.text("btxt", "BLOOD 0.0.30 · NATIVE GPU", badge_txt)
+                }
+            }
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                draw_pill_btn(mut v, "smpl_0", "Knight", s.active_sample == 0, false, Msg.LoadSample { idx: 0 })
+                draw_pill_btn(mut v, "smpl_1", "Watchtower", s.active_sample == 1, false, Msg.LoadSample { idx: 1 })
+                draw_pill_btn(mut v, "smpl_2", "Badge", s.active_sample == 2, false, Msg.LoadSample { idx: 2 })
+                draw_pill_btn(mut v, "btn_open", "Open PNG...", false, false, Msg.OpenFile)
+                draw_pill_btn(mut v, "btn_export", "Export Pack", false, true, Msg.ExportPack)
+            }
+        }
+
+        // MAIN WORKSPACE (Viewport + Right Inspector)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // LEFT: INTERACTIVE GPU VIEWPORT
+            v.col("stage", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, style: stage_st }) { mut v =>
+                v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween, style: toolbar_st }) { mut v =>
+                    v.row("views", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        draw_pill_btn(mut v, "v_lit", "Lit", s.view_mode == .Lit, false, Msg.SelectView { mode: .Lit })
+                        draw_pill_btn(mut v, "v_alb", "Albedo", s.view_mode == .Albedo, false, Msg.SelectView { mode: .Albedo })
+                        draw_pill_btn(mut v, "v_nrm", "Normal", s.view_mode == .Normal, false, Msg.SelectView { mode: .Normal })
+                        draw_pill_btn(mut v, "v_msk", "Mask", s.view_mode == .Mask, false, Msg.SelectView { mode: .Mask })
+                        draw_pill_btn(mut v, "v_del", "Delit", s.view_mode == .Delit, false, Msg.SelectView { mode: .Delit })
+                        draw_pill_btn(mut v, "v_ctr", "Center Light", false, false, Msg.CenterLight)
+                    }
+                    let light_txt = if s.detected_light {
+                        "Painted Light: ${std.f64.floor(s.est_angle + 0.5).to_i64()} deg"
+                    } else {
+                        "Painted Light: none"
+                    }
+                    v.text("est", light_txt, muted_st)
+                }
+
+                // Centered interactive sprite frame
+                v.col("center_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.col("frame", ui.Box { w: .Hug, h: .Hug, align: .Center, style: frame_st }) { mut v =>
+                        let dw_f = s.disp_w.to_f32()
+                        let dh_f = s.disp_h.to_f32()
+                        v.col("sprite_hit", ui.Box { w: .Fixed { pt: dw_f }, h: .Fixed { pt: dh_f } }) { mut v =>
+                            v.on_drag { ev =>
+                                .Some(Msg.SetLight { rx: ev.ratio_x(), ry: ev.ratio_y() })
+                            }
+                            if s.tex_id.raw != 0u32 {
+                                v.image("sprite_gpu", ui.Size.new(dw_f, dh_f), s.tex_id)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // RIGHT: INSPECTOR SIDEBAR
+            v.scroll("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 10.0, style: side_st }) { mut v =>
+                // POINT LIGHT CARD
+                v.col("card_light", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card_st }) { mut v =>
+                    v.row("lt_hd", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.text("lt_t", "POINT LIGHT", sec_title_st)
+                        v.text("lt_ms", "${format_hundredths(s.relight_ms)} ms", muted_st)
+                    }
+                    v.row("swatches", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        draw_swatch(mut v, "sw_torch", "Torch", 0xFFB85Cu32, s.col_r == 255 && s.col_g == 184, 255, 184, 92)
+                        draw_swatch(mut v, "sw_blood", "Blood", 0xFF4D5Eu32, s.col_r == 255 && s.col_g == 77, 255, 77, 94)
+                        draw_swatch(mut v, "sw_moon", "Moon", 0x8FD3FFu32, s.col_r == 143 && s.col_g == 211, 143, 211, 255)
+                        draw_swatch(mut v, "sw_white", "White", 0xFFFFFFu32, s.col_r == 255 && s.col_g == 255, 255, 255, 255)
+                    }
+                    draw_crimson_slider(mut v, "sl_lz", "Height (Z)", "${std.f64.floor(s.lz + 0.5).to_i64()}", s.lz, 2.0, 200.0) { val => Msg.SetLz { v: val } }
+                    draw_crimson_slider(mut v, "sl_fo", "Falloff Radius", "${std.f64.floor(s.falloff + 0.5).to_i64()} px", s.falloff, 16.0, 400.0) { val => Msg.SetFalloff { v: val } }
+                    draw_crimson_slider(mut v, "sl_br", "Brightness", "${std.f64.floor(s.brightness + 0.5).to_i64()}%", s.brightness, 0.0, 500.0) { val => Msg.SetBrightness { v: val } }
+                    draw_crimson_slider(mut v, "sl_am", "Ambient", "${std.f64.floor(s.ambient + 0.5).to_i64()}%", s.ambient, 0.0, 100.0) { val => Msg.SetAmbient { v: val } }
+                    draw_crimson_slider(mut v, "sl_mm", "Mask Influence", "${std.f64.floor(s.mask_strength + 0.5).to_i64()}%", s.mask_strength, 0.0, 100.0) { val => Msg.SetMaskMix { v: val } }
+                    v.row("lt_toggles", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        draw_pill_btn(mut v, "tg_del", if s.delight_on { "Delight: ON" } else { "Delight: OFF" }, s.delight_on, false, Msg.ToggleDelight)
+                        draw_pill_btn(mut v, "tg_invy", if s.invert_y { "Invert Y: DX" } else { "OpenGL +Y" }, s.invert_y, false, Msg.ToggleInvertY)
+                    }
+                }
+
+                // NORMAL MAP CARD
+                v.col("card_norm", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card_st }) { mut v =>
+                    v.row("nm_hd", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.text("nm_t", "NORMAL MAP ENGINE", sec_title_st)
+                        v.text("nm_ms", "${format_tenths(s.normal_ms)} ms", muted_st)
+                    }
+                    v.row("presets", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        draw_pill_btn(mut v, "pr_obj", "Object", s.preset == .Object, false, Msg.SetPreset { preset: .Object })
+                        draw_pill_btn(mut v, "pr_chr", "Char", s.preset == .Character, false, Msg.SetPreset { preset: .Character })
+                        draw_pill_btn(mut v, "pr_arc", "Arch", s.preset == .Architecture, false, Msg.SetPreset { preset: .Architecture })
+                        draw_pill_btn(mut v, "pr_ter", "Terr", s.preset == .Terrain, false, Msg.SetPreset { preset: .Terrain })
+                    }
+                    draw_crimson_slider(mut v, "sl_sh", "Shape Strength", "${std.f64.floor(s.shape_strength + 0.5).to_i64()}", s.shape_strength, 0.0, 200.0) { val => Msg.SetShape { v: val } }
+                    draw_crimson_slider(mut v, "sl_ns", "Normal Strength", "${std.f64.floor(s.normal_strength + 0.5).to_i64()}", s.normal_strength, 0.0, 300.0) { val => Msg.SetNormalStrength { v: val } }
+                    draw_crimson_slider(mut v, "sl_fc", "Facet Splitting", "${std.f64.floor(s.facets + 0.5).to_i64()}", s.facets, 0.0, 100.0) { val => Msg.SetFacets { v: val } }
+                    draw_crimson_slider(mut v, "sl_sm", "Height Smooth", "${s.smoothing}", s.smoothing.to_f64(), 0.0, 6.0) { val =>
+                        let sm = std.f64.floor(val.to_f64() + 0.5)
+                        let sm_u = if sm < 0.0 { 0u32 } else if sm > 6.0 { 6u32 } else { sm.to_u32() }
+                        Msg.SetSmooth { v: sm_u }
+                    }
+                }
+            }
+        }
+
+        // FOOTER STATUS BAR
+        v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 16.0, align: .Center, justify: .SpaceBetween, style: footer_st }) { mut v =>
+            v.text("st_l", "${s.sprite_name}  |  ${s.albedo.width}x${s.albedo.height} (${s.disp_zoom}x)  |  Normal ${format_tenths(s.normal_ms)} ms  |  Relight ${format_hundredths(s.relight_ms)} ms", muted_st)
+            v.text("st_r", s.status, muted_st)
+        }
+    }
+}
+
+/// Launch the pure-Blood native GPU desktop studio window.
+pub fn run_desktop(
+    initial_path: str,
+    initial_preset: Option<lighter.Preset>,
+    screenshot_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host } fails { lighter.LighterError } {
+    let init_albedo = if !initial_path.is_empty() {
+        load_png_disk(initial_path)?
+    } else {
+        decode_embedded_png(SAMPLE_KNIGHT_B64)?
+    }
+    let icon_buf = decode_embedded_png(APP_ICON_B64)?
+    let start_preset: lighter.Preset = match initial_preset {
+        .Some(p) => p
+        .None => if initial_path.is_empty() { lighter.Preset.Character } else { lighter.Preset.Object }
+    }
+    let start_name = if initial_path.is_empty() { "lantern_knight.png" } else { initial_path.clone() }
+    let base_n = lighter.default_normal_options(start_preset)
+
+    let dummy_prep = lighter.prepare_lighting(init_albedo, .None, .None)?
+    let state = StudioState {
+        sprite_name: start_name
+        source_path: initial_path.clone()
+        status: "Drag across sprite to move the point light"
+        active_sample: if initial_path.is_empty() { 0 } else { 255 }
+        albedo: init_albedo.clone()
+        normal: init_albedo.clone()
+        mask: init_albedo.clone()
+        prepared: move dummy_prep
+        delit: init_albedo.clone()
+        lit: init_albedo.clone()
+        detected_light: false
+        est_angle: 135.0
+        est_fit: 0.0
+        view_mode: .Lit
+        preset: start_preset
+        shape_strength: base_n.shape_strength
+        normal_strength: 100.0
+        smoothing: base_n.smoothing
+        facets: base_n.facets
+        invert_y: false
+        lx: init_albedo.width.to_f64() * 0.27
+        ly: init_albedo.height.to_f64() * 0.25
+        lz: 28.0
+        falloff: 110.0
+        brightness: 270.0
+        ambient: 18.0
+        mask_strength: 100.0
+        delight_on: true
+        col_r: 255
+        col_g: 184
+        col_b: 92
+        normal_ms: 0.0
+        relight_ms: 0.0
+        tex_id: ui.ImageId.none()
+        icon_id: ui.ImageId.none()
+        disp_w: 1
+        disp_h: 1
+        disp_zoom: 1
+        disp_rgba: []
+        tex_dirty: true
+        icon_rgba: icon_buf.data
+        icon_w: icon_buf.width
+        icon_h: icon_buf.height
+        screenshot_path: screenshot_path.clone()
+        screenshot_frames: 0
+        screenshot_done: false
+    }
+    rebuild_maps(mut state)
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let title = "Pixel Lighter — Blood Native GPU Studio"
+
+    while r.next(
+        mut state,
+        |s, mut sh| {
+            sh.window(ui.app.MAIN, title, WIN_W, WIN_H)
+            if !s.screenshot_path.is_empty() && !s.screenshot_done {
+                sh.every("shot", std.time.millis(120), Msg.ScreenshotTick)
+            }
+        },
+        |_wid, s, mut v| {
+            draw_studio(s, mut v)
+        },
+        |mut s, move msg, mut cmds| {
+            match move msg {
+                .SelectView { mode } => {
+                    s.view_mode = mode
+                    refresh_display(mut s)
+                }
+                .LoadSample { idx } => {
+                    load_builtin_sample(mut s, idx)
+                }
+                .OpenFile => {
+                    if pick_png_dialog() is .Some(p) {
+                        match try load_png_disk(p) {
+                            .Ok(buf) => load_albedo_into(mut s, move buf, p.clone(), p, 255, .Object)
+                            .Err(e) => { s.status = "Open failed: ${e.msg}" }
+                        }
+                    }
+                }
+                .ExportPack => {
+                    export_current_pack(mut s)
+                }
+                .SetLight { rx, ry } => {
+                    s.lx = rx.to_f64() * s.albedo.width.to_f64()
+                    s.ly = ry.to_f64() * s.albedo.height.to_f64()
+                    recompute_relight(mut s)
+                }
+                .CenterLight => {
+                    s.lx = s.albedo.width.to_f64() * 0.5
+                    s.ly = s.albedo.height.to_f64() * 0.5
+                    recompute_relight(mut s)
+                }
+                .SetLightColor { r, g, b } => {
+                    s.col_r = r
+                    s.col_g = g
+                    s.col_b = b
+                    recompute_relight(mut s)
+                }
+                .SetLz { v } => {
+                    s.lz = v.to_f64()
+                    recompute_relight(mut s)
+                }
+                .SetFalloff { v } => {
+                    s.falloff = v.to_f64()
+                    recompute_relight(mut s)
+                }
+                .SetBrightness { v } => {
+                    s.brightness = v.to_f64()
+                    recompute_relight(mut s)
+                }
+                .SetAmbient { v } => {
+                    s.ambient = v.to_f64()
+                    recompute_relight(mut s)
+                }
+                .SetMaskMix { v } => {
+                    s.mask_strength = v.to_f64()
+                    recompute_relight(mut s)
+                }
+                .ToggleDelight => {
+                    s.delight_on = !s.delight_on
+                    recompute_relight(mut s)
+                }
+                .ToggleInvertY => {
+                    s.invert_y = !s.invert_y
+                    rebuild_maps(mut s)
+                }
+                .SetPreset { preset } => {
+                    apply_preset_defaults(mut s, preset)
+                    rebuild_maps(mut s)
+                }
+                .SetShape { v } => {
+                    s.shape_strength = v.to_f64()
+                    rebuild_maps(mut s)
+                }
+                .SetNormalStrength { v } => {
+                    s.normal_strength = v.to_f64()
+                    rebuild_maps(mut s)
+                }
+                .SetFacets { v } => {
+                    s.facets = v.to_f64()
+                    rebuild_maps(mut s)
+                }
+                .SetSmooth { v } => {
+                    if s.smoothing != v {
+                        s.smoothing = v
+                        rebuild_maps(mut s)
+                    }
+                }
+                .ScreenshotTick => {
+                    s.screenshot_frames += 1
+                    if s.screenshot_frames >= 3 && !s.screenshot_done {
+                        s.screenshot_done = true
+                        cmds.quit()
+                    }
+                }
+            }
+        },
+    ) {
+        if state.icon_id.raw == 0u32 && !state.icon_rgba.is_empty() {
+            let _ = r.with_window(ui.app.MAIN) { mut win =>
+                state.icon_id = win.upload_image(state.icon_rgba.view_of(), state.icon_w.to_u64(), state.icon_h.to_u64())
+            }
+            r.invalidate(ui.app.MAIN)
+        }
+        if state.tex_dirty && !state.disp_rgba.is_empty() {
+            let _ = r.with_window(ui.app.MAIN) { mut win =>
+                if state.tex_id.raw == 0u32 {
+                    state.tex_id = win.upload_image(state.disp_rgba.view_of(), state.disp_w.to_u64(), state.disp_h.to_u64())
+                } else {
+                    state.tex_id = win.replace_image(state.tex_id, state.disp_rgba.view_of(), state.disp_w.to_u64(), state.disp_h.to_u64())
+                }
+            }
+            state.tex_dirty = false
+            r.invalidate(ui.app.MAIN)
+        }
+        if !state.screenshot_path.is_empty() && state.screenshot_frames == 2 && !state.tex_dirty {
+            let shot_p = state.screenshot_path.clone()
+            let _ = r.with_window(ui.app.MAIN) { mut win =>
+                let _ = win.screenshot(shot_p)
+            }
+        }
+    }
+    0u8
+}
+
+priv fn parse_desktop_preset(s: str) -> Option<lighter.Preset> {
+    let low = std.text.ascii_lower_str(s)
+    match low {
+        "architecture" | "arch" => .Some(.Architecture)
+        "character" | "char" => .Some(.Character)
+        "object" | "obj" => .Some(.Object)
+        "terrain" => .Some(.Terrain)
+        _ => .None
+    }
+}
+
+/// Standalone GUI entry point (`PixelLighter.exe` on Windows — zero console window).
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        let img_path = ""
+        let preset_opt: Option<lighter.Preset> = .None
+        let shot_path = ""
+        let i: u64 = 0
+        while i < args.len() {
+            let tok = args[i]
+            if tok == "--preset" && i + 1 < args.len() {
+                i += 1
+                preset_opt = parse_desktop_preset(args[i])
+            } else if tok == "--screenshot" && i + 1 < args.len() {
+                i += 1
+                shot_path = args[i].clone()
+            } else if img_path.is_empty() && !tok.starts_with("-") {
+                img_path = tok.clone()
+            }
+            i += 1
+        }
+        run_desktop(img_path, preset_opt, shot_path) catch {
+            lighter.LighterError { .. } => return 1u8
+        }
+    }
+}

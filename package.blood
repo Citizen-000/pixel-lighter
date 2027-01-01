@@ -1,0 +1,28 @@
+/// Pixel Lighter — deterministic pixel-art normal map, light mask, delighting,
+/// surface-hint, and relighting engine in Blood (native CLI + WASM editor).
+///
+/// Algorithmic core adapted from @xprite/lighter (MIT, Copyright (c) 2026 rhinoc)
+/// and Pixel Art Lighter v3.6.1 (MIT, Copyright (c) 2026 Red Hat Sprite).
+Package {
+    name: "lighter"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    src: "src"
+    entry: "lighter.cli.main"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["pl_*"] }
+    windows: Windows {
+        icon: "docs/icon.ico"
+        product: "Pixel Lighter"
+        description: "Deterministic pixel-art normal maps, light masks, delighting, relighting, and MCP server"
+        company: "Megalith Entertainment"
+        copyright: "MIT License — Megalith Entertainment, Red Hat Sprite, rhinoc"
+    }
+}

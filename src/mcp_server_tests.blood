@@ -1,0 +1,96 @@
+namespace lighter.mcp_server
+
+test "mcp session initializes, lists all 6 tools, and runs lighter_pack over in-memory MemFs" {
+    provide { std.sys.MemFs } {
+        let session = create_session() catch { _ => { assert(false); return } }
+        let init_req = """
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}
+"""
+        let _ = session.feed(std.bytes.of_str(init_req).view_of())
+        let init_out = session.take_outbound()
+        assert(init_out.len() == 1)
+        let notif = """
+{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+"""
+        let _ = session.feed(std.bytes.of_str(notif).view_of())
+        let _ = session.take_outbound()
+
+        let list_req = """
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+"""
+        let _ = session.feed(std.bytes.of_str(list_req).view_of())
+        let list_out = session.take_outbound()
+        assert(list_out.len() == 1)
+        let list_txt = std.text.from_utf8_slice(list_out[0].bytes.view_of()) catch { _ => { assert(false); return } }
+        assert(list_txt.contains("lighter_estimate"))
+        assert(list_txt.contains("lighter_normal"))
+        assert(list_txt.contains("lighter_mask"))
+        assert(list_txt.contains("lighter_delight"))
+        assert(list_txt.contains("lighter_relight"))
+        assert(list_txt.contains("lighter_pack"))
+
+        // Create a 24x24 shaded orb PNG in MemFs and invoke lighter_pack through MCP JSON-RPC!
+        let size: u64 = 24
+        let rgba = Vec.with_capacity<u8>(size * size * 4)
+        for y in 0u64..size {
+            for x in 0u64..size {
+                let dx = x.to_f64() - 11.5
+                let dy = y.to_f64() - 11.5
+                let inside = dx * dx + dy * dy < 100.0
+                let shade = lighter.clamp_u8(70.0 + 140.0 * lighter.clamp_f64((-dx - dy) / 24.0 + 0.5, 0.0, 1.0))
+                rgba.push(shade)
+                rgba.push(shade)
+                rgba.push(shade)
+                rgba.push(if inside { 255 } else { 0 })
+            }
+        }
+        let sprite_png = lighter.io.encode_png(lighter.PixelBuffer { width: 24, height: 24, data: rgba }) catch {
+            _ => { assert(false); return }
+        }
+        std.sys.Fs.write("orb.png", sprite_png) catch { _ => { assert(false); return } }
+
+        let call_req = """
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lighter_pack","arguments":{"input_path":"orb.png","out_dir":"out","preset":"object","preview_image":"lit"}}}
+"""
+        let ev_opt = session.feed(std.bytes.of_str(call_req).view_of())
+        let .Some(ev) = ev_opt else {
+            assert(false)
+            return
+        }
+        match ev {
+            .CallTool { call } => {
+                let res = dispatch_tool(call)
+                assert(!res.is_error())
+                assert(res.content.len() == 2)
+                let _ = session.reply_tool(call.id, move res)
+            }
+            _ => { assert(false) }
+        }
+        let replies = session.take_outbound()
+        assert(replies.len() == 1)
+        assert(std.sys.Fs.exists("out/orb_normal.png")?)
+        assert(std.sys.Fs.exists("out/orb_mask.png")?)
+        assert(std.sys.Fs.exists("out/orb_delit.png")?)
+        assert(std.sys.Fs.exists("out/orb_preview.png")?)
+        assert(std.sys.Fs.exists("out/orb_meta.json")?)
+
+        // Exercise lighter_estimate + lighter_normal with inline Moonfell hints_json via MCP
+        let est_req = """
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"lighter_estimate","arguments":{"input_path":"orb.png"}}}
+"""
+        let est_ev = session.feed(std.bytes.of_str(est_req).view_of())
+        let .Some(est_e) = est_ev else { assert(false); return }
+        match est_e {
+            .CallTool { call } => {
+                let res = dispatch_tool(call)
+                assert(!res.is_error())
+                let _ = session.reply_tool(call.id, move res)
+            }
+            _ => { assert(false) }
+        }
+        let est_replies = session.take_outbound()
+        assert(est_replies.len() == 1)
+        let est_txt = std.text.from_utf8_slice(est_replies[0].bytes.view_of())?
+        assert(est_txt.contains("\\\"detected\\\":true"))
+    }
+}

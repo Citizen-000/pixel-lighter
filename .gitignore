@@ -1,0 +1,5 @@
+bin/
+out/
+pixel_lighter_out/
+web/lighter.wasm
+.blood/

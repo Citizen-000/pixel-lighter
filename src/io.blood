@@ -1,0 +1,91 @@
+namespace lighter.io
+
+/// Parse a preset name ("architecture", "character", "object", "terrain").
+pub fn parse_preset(s: str) -> lighter.Preset fails { lighter.LighterError } {
+    let low = std.text.ascii_lower_str(s)
+    match low {
+        "architecture" | "arch" => .Architecture
+        "character" | "char" => .Character
+        "object" | "obj" => .Object
+        "terrain" => .Terrain
+        _ => fail lighter.LighterError { msg: "unknown preset '$s' (expected architecture, character, object, terrain)" }
+    }
+}
+
+priv fn parse_hex_nibble(b: u8) -> u8 fails { lighter.LighterError } {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    fail lighter.LighterError { msg: "invalid hex digit in color" }
+}
+
+/// Parse a 6-digit hex color ("RRGGBB" or "#RRGGBB").
+pub fn parse_hex_rgb(raw: str) -> (u8, u8, u8) fails { lighter.LighterError } {
+    let s = if raw.starts_with("#") { raw[1..raw.len()].clone() } else { raw.clone() }
+    if s.len() != 6 {
+        fail lighter.LighterError { msg: "expected 6-digit hex color RRGGBB, got '$raw'" }
+    }
+    let r = (parse_hex_nibble(s.byte(0))? << 4) | parse_hex_nibble(s.byte(1))?
+    let g = (parse_hex_nibble(s.byte(2))? << 4) | parse_hex_nibble(s.byte(3))?
+    let b = (parse_hex_nibble(s.byte(4))? << 4) | parse_hex_nibble(s.byte(5))?
+    (r, g, b)
+}
+
+/// Decode an image file (PNG/JPEG/WebP/BMP/GIF/etc.) into a straight-alpha RGBA PixelBuffer.
+pub fn load_image(path: str) -> lighter.PixelBuffer needs { std.sys.Fs } fails { lighter.LighterError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail lighter.LighterError { msg: "cannot read file '$path'" }
+    }
+    let img = image.decode(bytes.view_of(), image.Caps { max_pixels: lighter.MAX_IMAGE_PIXELS }) catch {
+        _ => fail lighter.LighterError { msg: "cannot decode image '$path'" }
+    }
+    lighter.PixelBuffer { width: img.w, height: img.h, data: img.pixels }
+}
+
+/// Encode a PixelBuffer to lossless PNG bytes.
+pub fn encode_png(buf: lighter.PixelBuffer) -> Vec<u8> fails { lighter.LighterError } {
+    image.png_encode(image.Image { w: buf.width, h: buf.height, pixels: buf.data.clone() }) catch {
+        _ => fail lighter.LighterError { msg: "failed to encode PNG" }
+    }
+}
+
+/// Save a PixelBuffer as a PNG file on disk (creating parent directories if needed).
+pub fn save_png(path: str, buf: lighter.PixelBuffer) -> Vec<u8> needs { std.sys.Fs } fails { lighter.LighterError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail lighter.LighterError { msg: "cannot create directory '$parent'" }
+            }
+        }
+    }
+    let encoded = encode_png(buf)?
+    std.sys.Fs.write(path, encoded) catch {
+        std.sys.IoError { .. } => fail lighter.LighterError { msg: "cannot write file '$path'" }
+    }
+    encoded
+}
+
+/// Decode a JSON HintSet string.
+pub fn decode_hints(txt: str) -> lighter.HintSet fails { lighter.LighterError } {
+    std.json.decode<lighter.HintSet>(txt) catch {
+        std.json.Bad { .. } => fail lighter.LighterError { msg: "invalid HintSet JSON" }
+    }
+}
+
+/// Load a HintSet from a JSON file path.
+pub fn load_hints(path: str) -> lighter.HintSet needs { std.sys.Fs } fails { lighter.LighterError } {
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail lighter.LighterError { msg: "cannot read hints '$path'" }
+        std.Malformed { .. } => fail lighter.LighterError { msg: "invalid UTF-8 in hints '$path'" }
+    }
+    decode_hints(txt)?
+}
+
+/// Extract filename stem without extension.
+pub fn file_stem(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
+    let base = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { norm }
+    let dot_pos = base.find(".") catch { std.NotFound {} => return base }
+    base[0..dot_pos].clone()
+}

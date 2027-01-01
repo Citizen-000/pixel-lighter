@@ -1,0 +1,1646 @@
+<!doctype html>
+<!--
+Pixel Lighter — Local Studio Edition (Blood 0.0.30 WASM)
+MIT License — Copyright (c) 2027 Megalith Entertainment
+Adapted from Pixel Art Lighter v3.6.1 (MIT, Copyright (c) 2026 Red Hat Sprite)
+and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pixel Lighter — Blood WASM Studio</title>
+  <link rel="icon" type="image/x-icon" href="./favicon.ico" />
+  <link rel="icon" type="image/png" href="./icon.png" />
+  <style>
+    :root {
+      --bg: #100b0e;
+      --panel: #171015;
+      --panel-2: #22171e;
+      --border: #3c2630;
+      --border-hi: #6d3a4b;
+      --text: #f5ecf0;
+      --muted: #a9909b;
+      --accent: #e53948;
+      --accent-hi: #ff5263;
+      --accent-dim: rgba(229, 57, 72, 0.18);
+      --ember: #ffb85c;
+      --warn: #ffb85c;
+      --danger: #ff5263;
+      --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; height: 100%; background: var(--bg); color: var(--text);
+      font-family: var(--sans); font-size: 13px; overflow: hidden;
+    }
+    .app {
+      display: grid;
+      grid-template-rows: 46px 1fr 28px;
+      grid-template-columns: 1fr 350px;
+      height: 100vh;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; gap: 10px;
+      padding: 0 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex; align-items: baseline; gap: 8px; margin-right: 10px;
+    }
+    .brand h1 {
+      margin: 0; font-size: 14px; font-weight: 700; letter-spacing: 0.03em; color: var(--text);
+    }
+    .badge {
+      font-family: var(--mono); font-size: 11px; padding: 2px 7px;
+      border-radius: 4px; background: var(--accent-dim); color: var(--accent-hi);
+      border: 1px solid rgba(229, 57, 72, 0.45);
+    }
+    .spacer { flex: 1; }
+    button, select, input[type="number"], input[type="text"] {
+      font: inherit; color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 5px;
+      padding: 5px 9px; outline: none;
+    }
+    button { cursor: pointer; transition: border-color 0.12s, background 0.12s; }
+    button:hover:not(:disabled) { border-color: var(--border-hi); background: #2f1f29; }
+    button.primary {
+      background: rgba(229, 57, 72, 0.24); border-color: var(--accent); color: #fff0f2;
+    }
+    button.primary:hover:not(:disabled) { background: rgba(229, 57, 72, 0.38); }
+    button.active {
+      background: var(--accent-dim); border-color: var(--accent); color: var(--accent-hi);
+    }
+    button.small { padding: 3px 7px; font-size: 12px; }
+    button:disabled { opacity: 0.42; cursor: default; }
+
+    /* Viewport */
+    .stage-wrap {
+      position: relative; overflow: hidden;
+      display: flex; flex-direction: column;
+      background: #0b080a;
+    }
+    .stage-toolbar {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      padding: 7px 12px; background: #140e12; border-bottom: 1px solid var(--border);
+    }
+    .seg-group {
+      display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+    }
+    .seg-group button {
+      border: 0; border-right: 1px solid var(--border); border-radius: 0;
+      padding: 4px 10px; font-size: 12px; background: var(--panel-2);
+    }
+    .seg-group button:last-child { border-right: 0; }
+    .seg-group button.active { background: var(--accent-dim); color: var(--accent-hi); }
+
+    .viewport {
+      position: relative; flex: 1; overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
+      background-color: #1c151a;
+      background-image:
+        linear-gradient(45deg, #251b22 25%, transparent 25%),
+        linear-gradient(-45deg, #251b22 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #251b22 75%),
+        linear-gradient(-45deg, transparent 75%, #251b22 75%);
+      background-size: 20px 20px;
+      background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+      user-select: none;
+    }
+    .viewport.drag-over {
+      outline: 2px dashed var(--accent); outline-offset: -8px;
+    }
+    #canvas-host {
+      position: relative; transform-origin: 0 0;
+    }
+    #sprite-canvas {
+      display: block; image-rendering: pixelated; image-rendering: crisp-edges;
+      box-shadow: 0 0 0 1px rgba(255,255,255,0.12), 0 12px 36px rgba(0,0,0,0.55);
+    }
+    #overlay-canvas {
+      position: absolute; inset: 0; pointer-events: none;
+    }
+    .drop-empty {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 10px;
+      color: var(--muted); pointer-events: none;
+    }
+    .drop-empty strong { color: var(--text); font-size: 15px; }
+
+    /* Inspector Sidebar */
+    aside {
+      display: flex; flex-direction: column;
+      background: var(--panel); border-left: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .tabs {
+      display: grid; grid-template-columns: repeat(4, 1fr);
+      border-bottom: 1px solid var(--border);
+      background: #140e12;
+    }
+    .tabs button {
+      border: 0; border-radius: 0; border-bottom: 2px solid transparent;
+      padding: 9px 4px; background: transparent; font-size: 12px; color: var(--muted);
+    }
+    .tabs button.active {
+      color: var(--accent-hi); border-bottom-color: var(--accent); background: var(--panel);
+    }
+    .pane {
+      flex: 1; overflow-y: auto; padding: 12px; display: none;
+      flex-direction: column; gap: 12px;
+    }
+    .pane.active { display: flex; }
+
+    .section {
+      background: #140e12; border: 1px solid var(--border);
+      border-radius: 7px; padding: 10px; display: flex; flex-direction: column; gap: 9px;
+    }
+    .section-title {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 11px; font-weight: 700; letter-spacing: 0.06em;
+      text-transform: uppercase; color: var(--ember);
+    }
+    .row { display: flex; align-items: center; gap: 8px; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field-head {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 12px; color: #decbd3;
+    }
+    .field-head output {
+      font-family: var(--mono); font-size: 11px; color: var(--accent-hi);
+    }
+    input[type="range"] {
+      width: 100%; accent-color: var(--accent); margin: 0; cursor: pointer;
+    }
+    input[type="color"] {
+      width: 38px; height: 28px; padding: 2px; border-radius: 5px;
+      border: 1px solid var(--border); background: var(--panel-2); cursor: pointer;
+    }
+    label.check {
+      display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+      font-size: 12px; color: #e8d8df;
+    }
+    .sphere-wrap {
+      display: flex; gap: 10px; align-items: center;
+    }
+    #normal-sphere {
+      width: 116px; height: 116px; border-radius: 50%; cursor: crosshair;
+      border: 1px solid var(--border-hi); flex-shrink: 0;
+    }
+    .dir-grid {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; flex: 1;
+    }
+    .dir-grid button {
+      padding: 6px 0; font-size: 11px; font-family: var(--mono);
+    }
+    .hint-list {
+      display: flex; flex-direction: column; gap: 5px; max-height: 150px; overflow-y: auto;
+    }
+    .hint-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 8px; border-radius: 5px; background: var(--panel-2);
+      border: 1px solid var(--border); font-size: 11px; font-family: var(--mono);
+    }
+    .code-box {
+      font-family: var(--mono); font-size: 11px; line-height: 1.45;
+      background: #0d090b; border: 1px solid var(--border); border-radius: 5px;
+      padding: 8px; color: #e0ccd4; word-break: break-all; white-space: pre-wrap;
+    }
+    footer {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; gap: 16px;
+      padding: 0 12px; background: #140e12; border-top: 1px solid var(--border);
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
+    }
+    footer span strong { color: var(--text); font-weight: 600; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <img src="./icon.png" width="26" height="26" alt="" style="border-radius:5px;image-rendering:pixelated;" />
+        <h1>PIXEL LIGHTER</h1>
+        <span class="badge" id="wasm-badge">Loading Blood WASM...</span>
+      </div>
+      <button id="btn-load-albedo" class="primary">Load PNG</button>
+      <input id="file-albedo" type="file" accept="image/png,image/webp,image/jpeg" hidden />
+      <div class="seg-group" id="sample-switch" title="Load a bundled showcase sprite">
+        <button data-sample="knight" class="active">Lantern Knight</button>
+        <button data-sample="watchtower">Watchtower</button>
+        <button data-sample="badge">Lantern Badge</button>
+      </div>
+      <button id="btn-watch" title="Auto-reload linked PNGs when saved (Chrome/Edge)">Watch: Off</button>
+      <div class="spacer"></div>
+      <button id="btn-export-normal" disabled>Export Normal</button>
+      <button id="btn-export-mask" disabled>Export Mask</button>
+      <button id="btn-export-delit" disabled>Export Delit</button>
+      <button id="btn-export-lit" class="primary" disabled>Export Lit PNG</button>
+    </header>
+
+    <section class="stage-wrap">
+      <div class="stage-toolbar">
+        <div class="seg-group" id="view-switch">
+          <button data-view="lit" class="active">Lit</button>
+          <button data-view="albedo">Albedo</button>
+          <button data-view="normal">Normal</button>
+          <button data-view="mask">Mask</button>
+          <button data-view="delit">Delit</button>
+        </div>
+        <div class="seg-group">
+          <button id="btn-zoom-out" title="Zoom out">-</button>
+          <button id="btn-zoom-fit" title="Fit to viewport">Fit</button>
+          <button id="btn-zoom-in" title="Zoom in">+</button>
+        </div>
+        <label class="check"><input id="chk-follow" type="checkbox" /> Follow Mouse (F)</label>
+        <button id="btn-center-light" class="small">Center Light</button>
+        <div class="spacer"></div>
+        <span id="est-badge" style="font-family:var(--mono);font-size:11px;color:var(--muted);">Painted Light: —</span>
+      </div>
+
+      <div class="viewport" id="viewport">
+        <div id="canvas-host">
+          <canvas id="sprite-canvas" width="1" height="1"></canvas>
+          <canvas id="overlay-canvas" width="1" height="1"></canvas>
+        </div>
+        <div class="drop-empty" id="drop-empty">
+          <strong>Drop a pixel-art PNG here</strong>
+          <span>or click <b>Load Albedo PNG</b> / <b>Test Sprite</b> · Powered by Blood 0.0.30 WASM</span>
+        </div>
+      </div>
+    </section>
+
+    <aside>
+      <nav class="tabs" id="inspector-tabs">
+        <button data-tab="light" class="active">Light</button>
+        <button data-tab="generate">Generate</button>
+        <button data-tab="modify">Modify</button>
+        <button data-tab="io">Maps / CLI</button>
+      </nav>
+
+      <!-- LIGHT TAB -->
+      <div class="pane active" id="pane-light">
+        <div class="section">
+          <div class="section-title"><span>Point Light</span><span id="perf-relight"></span></div>
+          <div class="row-between">
+            <span style="font-size:12px;color:#decbd3;">Light Color</span>
+            <div class="row">
+              <input id="inp-light-color" type="color" value="#ffb85c" />
+              <button class="small" id="btn-light-gas" title="Warm torch / lantern">Torch</button>
+              <button class="small" id="btn-light-crimson" title="Blood crimson ember">Blood</button>
+              <button class="small" id="btn-light-quartz" title="Cool moonlight">Moon</button>
+              <button class="small" id="btn-light-white" title="Neutral white">White</button>
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Height (Z)</span><output id="out-lz">28</output></div>
+            <input id="inp-lz" type="range" min="1" max="300" step="1" value="28" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Falloff Radius (px)</span><output id="out-falloff">96</output></div>
+            <input id="inp-falloff" type="range" min="8" max="600" step="1" value="96" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Brightness (%)</span><output id="out-brightness">260</output></div>
+            <input id="inp-brightness" type="range" min="0" max="500" step="5" value="260" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Ambient (%)</span><output id="out-ambient">18</output></div>
+            <input id="inp-ambient" type="range" min="0" max="100" step="1" value="18" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Light Mask Influence (%)</span><output id="out-mask-mix">100</output></div>
+            <input id="inp-mask-mix" type="range" min="0" max="100" step="1" value="100" />
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-title"><span>Painted-Light Delighting</span></div>
+          <label class="check"><input id="chk-delight" type="checkbox" checked /> Divide out painted light before relighting</label>
+          <div class="field">
+            <div class="field-head"><span>Delight Azimuth (deg)</span><output id="out-delight-angle">auto</output></div>
+            <input id="inp-delight-angle" type="range" min="0" max="359" step="1" value="135" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Delight Influence (%)</span><output id="out-delight-inf">100</output></div>
+            <input id="inp-delight-inf" type="range" min="0" max="100" step="1" value="100" />
+          </div>
+          <label class="check"><input id="chk-delight-auto" type="checkbox" checked /> Use auto-estimated azimuth when detected</label>
+        </div>
+
+        <div class="section">
+          <div class="section-title"><span>Convention &amp; Background Key</span></div>
+          <label class="check"><input id="chk-invert-y" type="checkbox" /> Invert Y (DirectX -Y; off = OpenGL +Y Godot)</label>
+          <div class="row-between">
+            <label class="check"><input id="chk-hide-bg" type="checkbox" /> Hide BG Key</label>
+            <div class="row">
+              <input id="inp-bg-color" type="color" value="#000000" />
+              <button class="small" id="btn-detect-bg">Detect BG</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- GENERATE TAB -->
+      <div class="pane" id="pane-generate">
+        <div class="section">
+          <div class="section-title"><span>Normal Map (Blood WASM)</span><span id="perf-normal"></span></div>
+          <div class="row-between">
+            <span style="font-size:12px;">Preset</span>
+            <select id="sel-preset">
+              <option value="object" selected>Object</option>
+              <option value="character">Character</option>
+              <option value="architecture">Architecture</option>
+              <option value="terrain">Terrain</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Shape Strength</span><output id="out-shape">100</output></div>
+            <input id="inp-shape" type="range" min="0" max="200" step="1" value="100" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Normal Strength</span><output id="out-strength">100</output></div>
+            <input id="inp-strength" type="range" min="0" max="300" step="1" value="100" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Height Smoothing</span><output id="out-smooth">3</output></div>
+            <input id="inp-smooth" type="range" min="0" max="6" step="1" value="3" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Facet Splitting</span><output id="out-facets">35</output></div>
+            <input id="inp-facets" type="range" min="0" max="100" step="1" value="35" />
+          </div>
+          <div class="row-between">
+            <label class="check"><input id="chk-merge" type="checkbox" checked /> Merge Outlines</label>
+            <label class="check"><input id="chk-perceptual" type="checkbox" checked /> CIELAB Clusters</label>
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Painted-Light Weight (%)</span><output id="out-light-inf">60</output></div>
+            <input id="inp-light-inf" type="range" min="0" max="100" step="1" value="60" />
+          </div>
+          <div class="row-between">
+            <label class="check"><input id="chk-manual-angle" type="checkbox" /> Manual Light Angle</label>
+            <input id="inp-manual-angle" type="number" min="0" max="359" value="135" style="width:74px;" disabled />
+          </div>
+          <button id="btn-regen-normal" class="primary" disabled>Regenerate Normal Map</button>
+        </div>
+
+        <div class="section">
+          <div class="section-title"><span>Light Mask (Blood WASM)</span><span id="perf-mask"></span></div>
+          <div class="field">
+            <div class="field-head"><span>Shading Strength (%)</span><output id="out-m-str">100</output></div>
+            <input id="inp-m-str" type="range" min="0" max="100" step="1" value="100" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Darkest Floor (0-255)</span><output id="out-m-floor">20</output></div>
+            <input id="inp-m-floor" type="range" min="0" max="255" step="1" value="20" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Brightest Ceiling (0-255)</span><output id="out-m-ceil">255</output></div>
+            <input id="inp-m-ceil" type="range" min="0" max="255" step="1" value="255" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Cavity Darkening (%)</span><output id="out-m-cav">35</output></div>
+            <input id="inp-m-cav" type="range" min="0" max="100" step="1" value="35" />
+          </div>
+          <button id="btn-regen-mask" class="primary" disabled>Regenerate Light Mask</button>
+        </div>
+      </div>
+
+      <!-- MODIFY / HINTS TAB -->
+      <div class="pane" id="pane-modify">
+        <div class="section">
+          <div class="section-title"><span>Interactive Selection (Moonfell Hints)</span></div>
+          <div class="row-between">
+            <div class="seg-group" id="mod-target">
+              <button data-target="normal" class="active">Normal</button>
+              <button data-target="mask">Mask</button>
+            </div>
+            <div class="seg-group" id="mod-tool">
+              <button data-tool="off" class="active" title="Move light">Light</button>
+              <button data-tool="wand" title="Magic Wand (W): click/drag clusters; Shift adds, Alt subtracts">Wand</button>
+              <button data-tool="pencil" title="Pencil (B): paint selection">Pen</button>
+              <button data-tool="marquee" title="Marquee (M): box select">Box</button>
+            </div>
+          </div>
+          <div class="row-between">
+            <label class="check"><input id="chk-contiguous" type="checkbox" checked /> Contiguous Wand</label>
+            <span id="sel-count" style="font-family:var(--mono);font-size:11px;color:var(--accent);">0 px</span>
+          </div>
+          <div class="row">
+            <button id="btn-fill-holes" class="small" disabled>Fill Holes</button>
+            <button id="btn-sel-clear" class="small" disabled>Clear</button>
+            <button id="btn-sel-undo" class="small" disabled>Undo</button>
+          </div>
+        </div>
+
+        <div class="section" id="sec-normal-edit">
+          <div class="section-title"><span>Assign Normal Direction</span></div>
+          <div class="sphere-wrap">
+            <canvas id="normal-sphere" width="116" height="116" title="Click sphere to pick direction &amp; tilt"></canvas>
+            <div class="dir-grid" id="dir-grid">
+              <button data-dir="UpLeft">UL</button>
+              <button data-dir="Up">U</button>
+              <button data-dir="UpRight">UR</button>
+              <button data-dir="Left">L</button>
+              <button data-dir="Front">F</button>
+              <button data-dir="Right">R</button>
+              <button data-dir="DownLeft">DL</button>
+              <button data-dir="Down">D</button>
+              <button data-dir="DownRight">DR</button>
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-head"><span>Tilt Angle (deg)</span><output id="out-hint-tilt">45</output></div>
+            <input id="inp-hint-tilt" type="range" min="0" max="85" step="1" value="45" />
+          </div>
+          <div class="row">
+            <button id="btn-hint-avg" class="small" style="flex:1;" disabled>Average Selected</button>
+            <button id="btn-hint-apply-n" class="primary small" style="flex:1;" disabled>Apply to Selection</button>
+          </div>
+        </div>
+
+        <div class="section hidden" id="sec-mask-edit">
+          <div class="section-title"><span>Adjust Light Mask Selection</span></div>
+          <label class="check"><input id="chk-mask-rel" type="checkbox" checked /> Relative adjustment (off = fixed value)</label>
+          <div class="field">
+            <div class="field-head"><span>Brightness (%)</span><output id="out-hint-bright">-25</output></div>
+            <input id="inp-hint-bright" type="range" min="-100" max="100" step="1" value="-25" />
+          </div>
+          <button id="btn-hint-apply-m" class="primary small" disabled>Apply Mask Hint</button>
+        </div>
+
+        <div class="section">
+          <div class="section-title">
+            <span>Saved Hint Groups (<span id="hint-total">0</span>)</span>
+            <div class="row">
+              <button id="btn-hints-import" class="small">Import</button>
+              <button id="btn-hints-export" class="small" disabled>Export JSON</button>
+            </div>
+          </div>
+          <input id="file-hints" type="file" accept="application/json,.json" hidden />
+          <div class="hint-list" id="hint-list"></div>
+          <button id="btn-hints-clear" class="small" disabled>Clear All Hints</button>
+        </div>
+      </div>
+
+      <!-- IO / CLI TAB -->
+      <div class="pane" id="pane-io">
+        <div class="section">
+          <div class="section-title"><span>External Maps</span></div>
+          <div class="row-between">
+            <span id="info-albedo" style="font-size:12px;">Albedo: none</span>
+            <button class="small" id="btn-load-albedo-2">Load</button>
+          </div>
+          <div class="row-between">
+            <span id="info-normal" style="font-size:12px;">Normal: generated</span>
+            <button class="small" id="btn-load-normal">Load PNG</button>
+          </div>
+          <input id="file-normal" type="file" accept="image/png" hidden />
+          <div class="row-between">
+            <span id="info-mask" style="font-size:12px;">Mask: generated</span>
+            <button class="small" id="btn-load-mask">Load PNG</button>
+          </div>
+          <input id="file-mask" type="file" accept="image/png" hidden />
+        </div>
+
+        <div class="section">
+          <div class="section-title">
+            <span>Equivalent Native CLI Command</span>
+            <button class="small" id="btn-copy-cli">Copy</button>
+          </div>
+          <div class="code-box" id="cli-preview">bin\lighter.exe pack sprite.png --out-dir out</div>
+        </div>
+      </div>
+    </aside>
+
+    <footer>
+      <span>Image: <strong id="st-size">—</strong></span>
+      <span>Zoom: <strong id="st-zoom">100%</strong></span>
+      <span>Cursor: <strong id="st-cursor">—</strong></span>
+      <span>Normal: <strong id="st-normal">—</strong></span>
+      <div class="spacer"></div>
+      <span>MIT · Red Hat Sprite + rhinoc + Megalith (Blood 0.0.30)</span>
+    </footer>
+  </div>
+
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+
+    const PRESET_CODE = { architecture: 0, character: 1, object: 2, terrain: 3 };
+    const PRESET_DEFAULTS = {
+      architecture: { shape: 100, smooth: 1, facets: 20 },
+      character: { shape: 65, smooth: 2, facets: 15 },
+      object: { shape: 100, smooth: 3, facets: 35 },
+      terrain: { shape: 110, smooth: 3, facets: 50 },
+    };
+
+    const state = {
+      wasm: null,
+      width: 0,
+      height: 0,
+      filename: "sprite.png",
+      albedo: null,          // Uint8ClampedArray
+      baseNormal: null,      // generated or loaded before hints
+      baseMask: null,
+      normal: null,          // after hints
+      mask: null,            // after hints
+      delit: null,
+      lit: null,
+      estimate: null,        // { angle, fit } | null
+      view: "lit",
+      lightX: 0,
+      lightY: 0,
+      zoom: 4,
+      panX: 0,
+      panY: 0,
+      draggingLight: false,
+      panning: false,
+      spaceHeld: false,
+      panStart: null,
+      // Modify / hints state
+      modTarget: "normal",
+      modTool: "off",
+      selectedDir: "Up",
+      selection: null,       // Uint8Array(w * h)
+      selUndo: [],
+      selecting: false,
+      selSubtract: false,
+      marqueeStart: null,
+      marqueeNow: null,
+      hints: { width: 0, height: 0, normal_groups: [], mask_groups: [] },
+      nextHintId: 1,
+      prepHandle: 0n,
+      prepOutBlk: null,
+      // File watch
+      watchOn: false,
+      watchTimer: null,
+      albedoHandle: null,
+      albedoLastMod: 0,
+    };
+
+    // ---- Blood WASM bridge ----
+    async function initWasm() {
+      const resp = await fetch("./lighter.wasm", { cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} loading lighter.wasm`);
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      const ex = instance.exports;
+      if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
+      state.wasm = ex;
+      $("wasm-badge").textContent = "Blood 0.0.30 WASM Ready";
+    }
+
+    function wasmCopyIn(bytes) {
+      const ex = state.wasm;
+      if (!bytes || bytes.length === 0) return { ptr: 0, len: 0 };
+      const ptr = ex.blood_alloc(bytes.length, 16) >>> 0;
+      if (!ptr) throw new Error("WASM allocation failed");
+      new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+      return { ptr, len: bytes.length };
+    }
+    function wasmAllocOut(len) {
+      const ex = state.wasm;
+      const ptr = ex.blood_alloc(len, 16) >>> 0;
+      if (!ptr) throw new Error("WASM output allocation failed");
+      return { ptr, len };
+    }
+    function wasmFree(block) {
+      if (block && block.ptr && block.len) state.wasm.blood_free(block.ptr, block.len);
+    }
+
+    function hexToRgb24(hex) {
+      return parseInt(hex.replace("#", ""), 16) >>> 0;
+    }
+
+    function runWasmEstimate() {
+      if (!state.wasm || !state.albedo) return null;
+      const ex = state.wasm;
+      const inp = wasmCopyIn(state.albedo);
+      const out = wasmAllocOut(8);
+      try {
+        const ok = ex.pl_estimate(inp.ptr, inp.len, state.width, state.height, out.ptr, 2);
+        if (ok) {
+          const vals = new Float32Array(ex.memory.buffer, out.ptr, 2);
+          state.estimate = { angle: vals[0], fit: vals[1] };
+        } else {
+          state.estimate = null;
+        }
+      } finally {
+        wasmFree(inp);
+        wasmFree(out);
+      }
+      if (state.estimate) {
+        $("est-badge").textContent = `Painted Light: ${state.estimate.angle.toFixed(0)}° (fit ${state.estimate.fit.toFixed(2)})`;
+        if ($("chk-delight-auto").checked) {
+          $("inp-delight-angle").value = String(Math.round(state.estimate.angle));
+          $("out-delight-angle").textContent = `${Math.round(state.estimate.angle)}° (auto)`;
+        }
+      } else {
+        $("est-badge").textContent = "Painted Light: none detected";
+        if ($("chk-delight-auto").checked) $("out-delight-angle").textContent = "none";
+      }
+      return state.estimate;
+    }
+
+    function runWasmNormal() {
+      if (!state.wasm || !state.albedo) return;
+      const t0 = performance.now();
+      const ex = state.wasm;
+      const inp = wasmCopyIn(state.albedo);
+      const out = wasmAllocOut(state.albedo.length);
+      try {
+        let flags = 0;
+        if ($("chk-merge").checked) flags |= 1;
+        if ($("chk-invert-y").checked) flags |= 2;
+        if ($("chk-perceptual").checked) flags |= 4;
+        if ($("chk-manual-angle").checked) flags |= 8;
+        if ($("chk-hide-bg").checked) flags |= 16;
+
+        const ok = ex.pl_normal(
+          inp.ptr, inp.len, state.width, state.height,
+          PRESET_CODE[$("sel-preset").value],
+          Number($("inp-shape").value),
+          Number($("inp-strength").value),
+          Number($("inp-smooth").value),
+          Number($("inp-facets").value),
+          flags,
+          Number($("inp-manual-angle").value),
+          Number($("inp-light-inf").value),
+          hexToRgb24($("inp-bg-color").value),
+          out.ptr, out.len,
+        );
+        if (!ok) throw new Error("pl_normal failed");
+        state.baseNormal = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, out.ptr, out.len));
+      } finally {
+        wasmFree(inp);
+        wasmFree(out);
+      }
+      $("perf-normal").textContent = `${(performance.now() - t0).toFixed(1)} ms`;
+      $("info-normal").textContent = `Normal: generated (${$("sel-preset").value})`;
+      applyHintsAndRender();
+    }
+
+    function runWasmMask() {
+      if (!state.wasm || !state.albedo) return;
+      const t0 = performance.now();
+      const ex = state.wasm;
+      const inp = wasmCopyIn(state.albedo);
+      const out = wasmAllocOut(state.albedo.length);
+      try {
+        let flags = 0;
+        if ($("chk-hide-bg").checked) flags |= 2;
+        const ok = ex.pl_mask(
+          inp.ptr, inp.len, state.width, state.height,
+          Number($("inp-m-str").value),
+          Number($("inp-m-floor").value),
+          Number($("inp-m-ceil").value),
+          Number($("inp-m-cav").value),
+          flags,
+          hexToRgb24($("inp-bg-color").value),
+          out.ptr, out.len,
+        );
+        if (!ok) throw new Error("pl_mask failed");
+        state.baseMask = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, out.ptr, out.len));
+      } finally {
+        wasmFree(inp);
+        wasmFree(out);
+      }
+      $("perf-mask").textContent = `${(performance.now() - t0).toFixed(1)} ms`;
+      $("info-mask").textContent = "Mask: generated";
+      applyHintsAndRender();
+    }
+
+    function applyHintsAndRender() {
+      if (!state.albedo) return;
+      state.normal = state.baseNormal ? new Uint8ClampedArray(state.baseNormal) : null;
+      state.mask = state.baseMask ? new Uint8ClampedArray(state.baseMask) : null;
+
+      if (state.wasm && (state.hints.normal_groups.length > 0 || state.hints.mask_groups.length > 0)) {
+        const ex = state.wasm;
+        const nBlk = state.normal ? wasmCopyIn(state.normal) : { ptr: 0, len: 0 };
+        const mBlk = state.mask ? wasmCopyIn(state.mask) : { ptr: 0, len: 0 };
+        const jsonBytes = new TextEncoder().encode(JSON.stringify(state.hints));
+        const hBlk = wasmCopyIn(jsonBytes);
+        try {
+          const ok = ex.pl_apply_hints(
+            nBlk.ptr, nBlk.len,
+            mBlk.ptr, mBlk.len,
+            state.width, state.height,
+            hBlk.ptr, hBlk.len,
+            Number($("inp-strength").value),
+            $("chk-invert-y").checked ? 1 : 0,
+          );
+          if (ok) {
+            if (state.normal) state.normal = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, nBlk.ptr, nBlk.len));
+            if (state.mask) state.mask = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, mBlk.ptr, mBlk.len));
+          }
+        } finally {
+          wasmFree(nBlk);
+          wasmFree(mBlk);
+          wasmFree(hBlk);
+        }
+      }
+      rebuildPreparedHandle();
+      runWasmDelightAndRelight();
+    }
+
+    function freePreparedHandle() {
+      if (state.wasm && state.prepHandle && state.prepHandle !== 0n) {
+        state.wasm.pl_prep_free(state.prepHandle);
+        state.prepHandle = 0n;
+      }
+      if (state.wasm && state.prepOutBlk) {
+        wasmFree(state.prepOutBlk);
+        state.prepOutBlk = null;
+      }
+    }
+
+    function rebuildPreparedHandle() {
+      freePreparedHandle();
+      if (!state.wasm || !state.albedo) return;
+      const ex = state.wasm;
+      const aBlk = wasmCopyIn(state.albedo);
+      const nBlk = state.normal ? wasmCopyIn(state.normal) : { ptr: 0, len: 0 };
+      const mBlk = state.mask ? wasmCopyIn(state.mask) : { ptr: 0, len: 0 };
+      try {
+        state.prepHandle = ex.pl_prep_create(
+          aBlk.ptr, aBlk.len,
+          nBlk.ptr, nBlk.len,
+          mBlk.ptr, mBlk.len,
+          state.width, state.height,
+          $("chk-hide-bg").checked ? 1 : 0,
+          hexToRgb24($("inp-bg-color").value),
+        );
+        state.prepOutBlk = wasmAllocOut(state.albedo.length);
+      } finally {
+        wasmFree(aBlk);
+        wasmFree(nBlk);
+        wasmFree(mBlk);
+      }
+    }
+
+    function activeDelight() {
+      if (!$("chk-delight").checked) return { on: false, angle: 135, inf: 0 };
+      const auto = $("chk-delight-auto").checked;
+      if (auto && !state.estimate) return { on: false, angle: 135, inf: 0 };
+      const angle = auto && state.estimate ? state.estimate.angle : Number($("inp-delight-angle").value);
+      return { on: true, angle, inf: Number($("inp-delight-inf").value) };
+    }
+
+    function runWasmDelightAndRelight() {
+      if (!state.wasm || !state.albedo) return;
+      if (!state.prepHandle || state.prepHandle === 0n || !state.prepOutBlk) {
+        rebuildPreparedHandle();
+      }
+      if (!state.prepHandle || state.prepHandle === 0n || !state.prepOutBlk) return;
+      const ex = state.wasm;
+      const t0 = performance.now();
+      const d = activeDelight();
+      const outBlk = state.prepOutBlk;
+      let flags = 0;
+      if ($("chk-invert-y").checked) flags |= 1;
+      if (d.on) flags |= 2;
+
+      ex.pl_prep_relight(
+        state.prepHandle,
+        state.lightX, state.lightY, Number($("inp-lz").value),
+        Number($("inp-brightness").value),
+        Number($("inp-ambient").value),
+        Number($("inp-mask-mix").value),
+        Number($("inp-falloff").value),
+        hexToRgb24($("inp-light-color").value),
+        flags,
+        d.angle, d.inf,
+        outBlk.ptr, outBlk.len,
+      );
+      state.lit = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, outBlk.ptr, outBlk.len));
+
+      if (state.view === "delit" || !state.delit) {
+        ex.pl_prep_delight(
+          state.prepHandle,
+          d.angle, d.on ? d.inf : 0,
+          $("chk-invert-y").checked ? 1 : 0,
+          outBlk.ptr, outBlk.len,
+        );
+        state.delit = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, outBlk.ptr, outBlk.len));
+      }
+      $("perf-relight").textContent = `${(performance.now() - t0).toFixed(2)} ms`;
+      drawCanvas();
+      updateCliPreview();
+    }
+
+    // ---- Rendering & Overlay ----
+    function drawCanvas() {
+      if (!state.albedo) return;
+      const canvas = $("sprite-canvas");
+      if (canvas.width !== state.width || canvas.height !== state.height) {
+        canvas.width = state.width;
+        canvas.height = state.height;
+      }
+      const ctx = canvas.getContext("2d");
+      let pixels = state.lit;
+      if (state.view === "albedo") pixels = state.albedo;
+      else if (state.view === "normal") pixels = state.normal || state.albedo;
+      else if (state.view === "mask") pixels = state.mask || state.albedo;
+      else if (state.view === "delit") pixels = state.delit || state.albedo;
+      ctx.putImageData(new ImageData(pixels, state.width, state.height), 0, 0);
+      applyViewportTransform();
+      drawOverlay();
+    }
+
+    function applyViewportTransform() {
+      const host = $("canvas-host");
+      const canvas = $("sprite-canvas");
+      const ov = $("overlay-canvas");
+      const w = Math.max(1, Math.round(state.width * state.zoom));
+      const h = Math.max(1, Math.round(state.height * state.zoom));
+      canvas.style.width = `${w}px`;
+      canvas.style.height = `${h}px`;
+      if (ov.width !== w || ov.height !== h) {
+        ov.width = w;
+        ov.height = h;
+      }
+      host.style.transform = `translate(${Math.round(state.panX)}px, ${Math.round(state.panY)}px)`;
+      $("st-zoom").textContent = `${Math.round(state.zoom * 100)}%`;
+    }
+
+    function drawOverlay() {
+      const ov = $("overlay-canvas");
+      const ctx = ov.getContext("2d");
+      ctx.clearRect(0, 0, ov.width, ov.height);
+      if (!state.albedo) return;
+      const z = state.zoom;
+
+      // Selection highlight (visible while on Modify tab or using a selection tool)
+      const modActive = $("pane-modify").classList.contains("active") || state.modTool !== "off";
+      if (state.selection && modActive) {
+        ctx.fillStyle = "rgba(255, 82, 99, 0.36)";
+        for (let y = 0; y < state.height; y++) {
+          for (let x = 0; x < state.width; x++) {
+            if (state.selection[y * state.width + x]) {
+              ctx.fillRect(x * z, y * z, Math.ceil(z), Math.ceil(z));
+            }
+          }
+        }
+      }
+      if (state.marqueeStart && state.marqueeNow) {
+        const x0 = Math.min(state.marqueeStart.x, state.marqueeNow.x) * z;
+        const y0 = Math.min(state.marqueeStart.y, state.marqueeNow.y) * z;
+        const w = (Math.abs(state.marqueeNow.x - state.marqueeStart.x) + 1) * z;
+        const h = (Math.abs(state.marqueeNow.y - state.marqueeStart.y) + 1) * z;
+        ctx.strokeStyle = "#ff5263";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(x0 + 0.5, y0 + 0.5, w, h);
+        ctx.setLineDash([]);
+      }
+
+      // Light gizmo
+      if (state.view === "lit") {
+        const lx = (state.lightX + 0.5) * z;
+        const ly = (state.lightY + 0.5) * z;
+        ctx.strokeStyle = "rgba(0,0,0,0.65)";
+        ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(lx, ly, 8, 0, Math.PI * 2); ctx.stroke();
+        ctx.strokeStyle = $("inp-light-color").value;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(lx, ly, 8, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = $("inp-light-color").value;
+        ctx.beginPath(); ctx.arc(lx, ly, 2.5, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    function fitView() {
+      if (!state.albedo) return;
+      const vp = $("viewport").getBoundingClientRect();
+      const scale = Math.min((vp.width - 48) / state.width, (vp.height - 48) / state.height);
+      state.zoom = scale >= 1 ? Math.max(1, Math.floor(scale)) : Math.max(0.25, scale);
+      state.panX = 0;
+      state.panY = 0;
+      drawCanvas();
+    }
+
+    // ---- Image loading ----
+    async function decodeImageFile(file) {
+      const bmp = await createImageBitmap(file);
+      const c = document.createElement("canvas");
+      c.width = bmp.width; c.height = bmp.height;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(bmp, 0, 0);
+      const img = ctx.getImageData(0, 0, bmp.width, bmp.height);
+      bmp.close();
+      return img;
+    }
+
+    function setAlbedo(width, height, rgba, filename) {
+      state.width = width;
+      state.height = height;
+      state.filename = filename;
+      state.albedo = new Uint8ClampedArray(rgba);
+      state.selection = new Uint8Array(width * height);
+      state.selUndo = [];
+      state.hints = { width, height, normal_groups: [], mask_groups: [] };
+      state.lightX = Math.round(width * 0.28);
+      state.lightY = Math.round(height * 0.24);
+      const diag = Math.hypot(width, height);
+      const defFalloff = Math.min(600, Math.max(32, Math.round(diag * 0.65)));
+      $("inp-falloff").value = String(defFalloff);
+      $("out-falloff").textContent = String(defFalloff);
+
+      $("drop-empty").classList.add("hidden");
+      $("st-size").textContent = `${width}×${height}`;
+      $("info-albedo").textContent = `Albedo: ${filename} (${width}×${height})`;
+      for (const id of ["btn-export-normal", "btn-export-mask", "btn-export-delit", "btn-export-lit", "btn-regen-normal", "btn-regen-mask", "btn-fill-holes", "btn-sel-clear", "btn-hint-avg", "btn-hint-apply-n", "btn-hint-apply-m"]) {
+        $(id).disabled = false;
+      }
+
+      runWasmEstimate();
+      runWasmNormal();
+      runWasmMask();
+      renderHintList();
+      fitView();
+    }
+
+    function loadBuiltInTestSprite() {
+      const w = 64, h = 64;
+      const data = new Uint8ClampedArray(w * h * 4);
+      const pal = [
+        [24, 22, 34],   // outline
+        [62, 54, 78],   // deep shadow
+        [108, 94, 128], // mid
+        [168, 154, 178],// lit stone
+        [224, 214, 220],// highlight
+      ];
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const dx = x - 31.5, dy = y - 31.5;
+          const r = Math.hypot(dx, dy);
+          // Stepped temple pillar + orb silhouette
+          const inOrb = r <= 20.5;
+          const inBase = Math.abs(dx) <= 18 && y >= 42 && y <= 58;
+          if (!inOrb && !inBase) continue;
+          const edge = (inOrb && r > 18.8 && !inBase) || (inBase && (Math.abs(dx) > 16.5 || y >= 57));
+          let idx = 2;
+          if (edge) {
+            idx = 0;
+          } else if (inOrb) {
+            const nx = dx / 20, ny = -dy / 20, nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny));
+            const dot = nx * -0.58 + ny * 0.58 + nz * 0.57;
+            idx = dot > 0.78 ? 4 : dot > 0.48 ? 3 : dot > 0.16 ? 2 : 1;
+          } else {
+            idx = dx < -5 ? 3 : dx < 6 ? 2 : 1;
+            if (y === 44 || y === 50) idx = Math.max(1, idx - 1);
+          }
+          data[i] = pal[idx][0];
+          data[i + 1] = pal[idx][1];
+          data[i + 2] = pal[idx][2];
+          data[i + 3] = 255;
+        }
+      }
+      setAlbedo(w, h, data, "demo_crimson_orb.png");
+    }
+
+    const SAMPLES = {
+      knight: { url: "./examples/lantern_knight.png", name: "lantern_knight.png", preset: "character" },
+      watchtower: { url: "./examples/watchtower.png", name: "watchtower.png", preset: "architecture" },
+      badge: { url: "./examples/lantern_badge.png", name: "lantern_badge.png", preset: "object" },
+    };
+
+    async function loadBundledSample(key) {
+      const sp = SAMPLES[key];
+      if (!sp) return loadBuiltInTestSprite();
+      for (const b of $("sample-switch").querySelectorAll("button")) {
+        b.classList.toggle("active", b.dataset.sample === key);
+      }
+      try {
+        const resp = await fetch(sp.url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        const img = await decodeImageFile(blob);
+        $("sel-preset").value = sp.preset;
+        const d = PRESET_DEFAULTS[sp.preset];
+        $("inp-shape").value = String(d.shape); $("out-shape").textContent = String(d.shape);
+        $("inp-smooth").value = String(d.smooth); $("out-smooth").textContent = String(d.smooth);
+        $("inp-facets").value = String(d.facets); $("out-facets").textContent = String(d.facets);
+        setAlbedo(img.width, img.height, img.data, sp.name);
+      } catch {
+        loadBuiltInTestSprite();
+      }
+    }
+
+    // ---- Selection & Hints (Moonfell v3.6.1 workflow) ----
+    function pushSelectionUndo() {
+      if (!state.selection) return;
+      state.selUndo.push(new Uint8Array(state.selection));
+      if (state.selUndo.length > 24) state.selUndo.shift();
+      $("btn-sel-undo").disabled = false;
+    }
+
+    function updateSelectionCount() {
+      if (!state.selection) return;
+      let c = 0;
+      for (let i = 0; i < state.selection.length; i++) if (state.selection[i]) c++;
+      $("sel-count").textContent = `${c} px`;
+    }
+
+    function wandSelect(x, y, subtract) {
+      if (!state.albedo || x < 0 || y < 0 || x >= state.width || y >= state.height) return;
+      const w = state.width, h = state.height, a = state.albedo;
+      const seed = y * w + x;
+      if (a[seed * 4 + 3] === 0) return;
+      const sr = a[seed * 4], sg = a[seed * 4 + 1], sb = a[seed * 4 + 2];
+      const val = subtract ? 0 : 1;
+
+      if (!$("chk-contiguous").checked) {
+        for (let i = 0; i < w * h; i++) {
+          const k = i * 4;
+          if (a[k + 3] > 0 && a[k] === sr && a[k + 1] === sg && a[k + 2] === sb) {
+            state.selection[i] = val;
+          }
+        }
+      } else {
+        const seen = new Uint8Array(w * h);
+        const q = new Int32Array(w * h);
+        let head = 0, tail = 1;
+        q[0] = seed; seen[seed] = 1;
+        while (head < tail) {
+          const p = q[head++];
+          state.selection[p] = val;
+          const px = p % w, py = (p / w) | 0;
+          const nbs = [];
+          if (px > 0) nbs.push(p - 1);
+          if (px + 1 < w) nbs.push(p + 1);
+          if (py > 0) nbs.push(p - w);
+          if (py + 1 < h) nbs.push(p + w);
+          for (const nb of nbs) {
+            const k = nb * 4;
+            if (!seen[nb] && a[k + 3] > 0 && a[k] === sr && a[k + 1] === sg && a[k + 2] === sb) {
+              seen[nb] = 1;
+              q[tail++] = nb;
+            }
+          }
+        }
+      }
+      updateSelectionCount();
+      drawOverlay();
+    }
+
+    function fillSelectionHoles() {
+      if (!state.selection) return;
+      pushSelectionUndo();
+      const w = state.width, h = state.height, N = w * h;
+      const outside = new Uint8Array(N);
+      const q = new Int32Array(N);
+      let head = 0, tail = 0;
+      for (let i = 0; i < N; i++) {
+        const x = i % w, y = (i / w) | 0;
+        if ((x === 0 || y === 0 || x === w - 1 || y === h - 1) && !state.selection[i]) {
+          outside[i] = 1; q[tail++] = i;
+        }
+      }
+      while (head < tail) {
+        const p = q[head++];
+        const x = p % w, y = (p / w) | 0;
+        const nbs = [];
+        if (x > 0) nbs.push(p - 1);
+        if (x + 1 < w) nbs.push(p + 1);
+        if (y > 0) nbs.push(p - w);
+        if (y + 1 < h) nbs.push(p + w);
+        for (const nb of nbs) {
+          if (!outside[nb] && !state.selection[nb]) {
+            outside[nb] = 1; q[tail++] = nb;
+          }
+        }
+      }
+      for (let i = 0; i < N; i++) {
+        if (!outside[i] && state.albedo[i * 4 + 3] > 0) state.selection[i] = 1;
+      }
+      updateSelectionCount();
+      drawOverlay();
+    }
+
+    function selectedPixelList() {
+      const list = [];
+      if (!state.selection) return list;
+      for (let i = 0; i < state.selection.length; i++) if (state.selection[i]) list.push(i);
+      return list;
+    }
+
+    function addNormalHint(direction) {
+      const pixels = selectedPixelList();
+      if (pixels.length === 0) return;
+      state.hints.normal_groups.push({
+        id: state.nextHintId++,
+        direction,
+        tilt: Number($("inp-hint-tilt").value),
+        base_tilt: 45,
+        has_average: false,
+        avg_x: 0, avg_y: 0, avg_z: 1,
+        pixels,
+      });
+      renderHintList();
+      applyHintsAndRender();
+    }
+
+    function addMaskHint() {
+      const pixels = selectedPixelList();
+      if (pixels.length === 0) return;
+      state.hints.mask_groups.push({
+        brightness: Number($("inp-hint-bright").value),
+        relative: $("chk-mask-rel").checked,
+        pixels,
+      });
+      renderHintList();
+      applyHintsAndRender();
+    }
+
+    function renderHintList() {
+      const list = $("hint-list");
+      list.innerHTML = "";
+      const total = state.hints.normal_groups.length + state.hints.mask_groups.length;
+      $("hint-total").textContent = String(total);
+      $("btn-hints-export").disabled = total === 0;
+      $("btn-hints-clear").disabled = total === 0;
+
+      state.hints.normal_groups.forEach((g, idx) => {
+        const div = document.createElement("div");
+        div.className = "hint-item";
+        div.innerHTML = `<span>N#${g.id} ${g.direction} ${g.tilt}° (${g.pixels.length}px)</span>`;
+        const del = document.createElement("button");
+        del.className = "small"; del.textContent = "×";
+        del.onclick = () => { state.hints.normal_groups.splice(idx, 1); renderHintList(); applyHintsAndRender(); };
+        div.appendChild(del);
+        list.appendChild(div);
+      });
+      state.hints.mask_groups.forEach((g, idx) => {
+        const div = document.createElement("div");
+        div.className = "hint-item";
+        div.innerHTML = `<span>M#${idx + 1} ${g.relative ? (g.brightness >= 0 ? "+" : "") : "="}${g.brightness}% (${g.pixels.length}px)</span>`;
+        const del = document.createElement("button");
+        del.className = "small"; del.textContent = "×";
+        del.onclick = () => { state.hints.mask_groups.splice(idx, 1); renderHintList(); applyHintsAndRender(); };
+        div.appendChild(del);
+        list.appendChild(div);
+      });
+    }
+
+    // ---- 3D Normal Direction Sphere ----
+    function drawNormalSphere() {
+      const c = $("normal-sphere");
+      const ctx = c.getContext("2d");
+      const r = c.width / 2;
+      const img = ctx.createImageData(c.width, c.height);
+      const invertY = $("chk-invert-y").checked;
+      for (let y = 0; y < c.height; y++) {
+        for (let x = 0; x < c.width; x++) {
+          const nx = (x - r + 0.5) / (r - 2);
+          const ny = (r - 0.5 - y) / (r - 2);
+          const d2 = nx * nx + ny * ny;
+          const i = (y * c.width + x) * 4;
+          if (d2 > 1) continue;
+          const nz = Math.sqrt(1 - d2);
+          img.data[i] = Math.round((nx + 1) * 127.5);
+          img.data[i + 1] = Math.round(((invertY ? -ny : ny) + 1) * 127.5);
+          img.data[i + 2] = Math.round((nz + 1) * 127.5);
+          img.data[i + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      // Draw selected direction reticle
+      const dirMap = {
+        Front: [0, 0], Up: [0, 1], Down: [0, -1], Left: [-1, 0], Right: [1, 0],
+        UpLeft: [-0.707, 0.707], UpRight: [0.707, 0.707],
+        DownLeft: [-0.707, -0.707], DownRight: [0.707, -0.707],
+      };
+      const dv = dirMap[state.selectedDir] || [0, 0];
+      const tiltRad = (Number($("inp-hint-tilt").value) * Math.PI) / 180;
+      const sx = r + dv[0] * Math.sin(tiltRad) * (r - 4);
+      const sy = r - dv[1] * Math.sin(tiltRad) * (r - 4);
+      ctx.strokeStyle = "#000"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    $("normal-sphere").addEventListener("pointerdown", (e) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const r = rect.width / 2;
+      const nx = Math.max(-1, Math.min(1, (e.clientX - rect.left - r) / (r - 2)));
+      const ny = Math.max(-1, Math.min(1, (r - (e.clientY - rect.top)) / (r - 2)));
+      const mag = Math.min(0.996, Math.hypot(nx, ny));
+      const tiltDeg = Math.round((Math.asin(mag) * 180) / Math.PI);
+      $("inp-hint-tilt").value = String(Math.min(85, tiltDeg));
+      $("out-hint-tilt").textContent = $("inp-hint-tilt").value;
+      if (mag < 0.14) {
+        state.selectedDir = "Front";
+      } else {
+        const oct = ((Math.round(Math.atan2(ny, nx) / (Math.PI / 4)) % 8) + 8) % 8;
+        state.selectedDir = ["Right", "UpRight", "Up", "UpLeft", "Left", "DownLeft", "Down", "DownRight"][oct];
+      }
+      syncDirButtons();
+      drawNormalSphere();
+    });
+
+    function syncDirButtons() {
+      for (const b of $("dir-grid").querySelectorAll("button")) {
+        b.classList.toggle("active", b.dataset.dir === state.selectedDir);
+      }
+    }
+
+    // ---- Pointer coordinates & interactions ----
+    function eventToPixel(e) {
+      const rect = $("sprite-canvas").getBoundingClientRect();
+      const x = Math.floor(((e.clientX - rect.left) / rect.width) * state.width);
+      const y = Math.floor(((e.clientY - rect.top) / rect.height) * state.height);
+      return { x, y };
+    }
+
+    $("viewport").addEventListener("pointerdown", (e) => {
+      if (!state.albedo) return;
+      if (e.button === 1 || state.spaceHeld) {
+        state.panning = true;
+        state.panStart = { x: e.clientX - state.panX, y: e.clientY - state.panY };
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+      if (e.button !== 0) return;
+      const p = eventToPixel(e);
+      if (state.modTool !== "off") {
+        pushSelectionUndo();
+        state.selecting = true;
+        state.selSubtract = e.altKey;
+        if (!e.shiftKey && !e.altKey) state.selection.fill(0);
+        if (state.modTool === "wand") {
+          wandSelect(p.x, p.y, state.selSubtract);
+        } else if (state.modTool === "pencil") {
+          if (p.x >= 0 && p.y >= 0 && p.x < state.width && p.y < state.height && state.albedo[(p.y * state.width + p.x) * 4 + 3] > 0) {
+            state.selection[p.y * state.width + p.x] = state.selSubtract ? 0 : 1;
+            updateSelectionCount();
+            drawOverlay();
+          }
+        } else if (state.modTool === "marquee") {
+          state.marqueeStart = p;
+          state.marqueeNow = p;
+          drawOverlay();
+        }
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+      state.draggingLight = true;
+      state.lightX = p.x;
+      state.lightY = p.y;
+      runWasmDelightAndRelight();
+      e.currentTarget.setPointerCapture(e.pointerId);
+    });
+
+    $("viewport").addEventListener("pointermove", (e) => {
+      if (!state.albedo) return;
+      if (state.panning && state.panStart) {
+        state.panX = e.clientX - state.panStart.x;
+        state.panY = e.clientY - state.panStart.y;
+        applyViewportTransform();
+        return;
+      }
+      const p = eventToPixel(e);
+      if (p.x >= 0 && p.y >= 0 && p.x < state.width && p.y < state.height) {
+        $("st-cursor").textContent = `(${p.x}, ${p.y})`;
+        if (state.normal) {
+          const at = (p.y * state.width + p.x) * 4;
+          const nx = ((state.normal[at] / 255) * 2 - 1).toFixed(2);
+          const ny = ((state.normal[at + 1] / 255) * 2 - 1).toFixed(2);
+          const nz = ((state.normal[at + 2] / 255) * 2 - 1).toFixed(2);
+          $("st-normal").textContent = `(${nx}, ${ny}, ${nz})`;
+        }
+      }
+      if (state.selecting) {
+        if (state.modTool === "wand") wandSelect(p.x, p.y, state.selSubtract);
+        else if (state.modTool === "pencil") {
+          if (p.x >= 0 && p.y >= 0 && p.x < state.width && p.y < state.height && state.albedo[(p.y * state.width + p.x) * 4 + 3] > 0) {
+            state.selection[p.y * state.width + p.x] = state.selSubtract ? 0 : 1;
+            updateSelectionCount();
+            drawOverlay();
+          }
+        } else if (state.modTool === "marquee") {
+          state.marqueeNow = p;
+          drawOverlay();
+        }
+        return;
+      }
+      if (state.draggingLight || ($("chk-follow").checked && state.modTool === "off")) {
+        state.lightX = p.x;
+        state.lightY = p.y;
+        runWasmDelightAndRelight();
+      }
+    });
+
+    $("viewport").addEventListener("pointerup", () => {
+      if (state.selecting && state.modTool === "marquee" && state.marqueeStart && state.marqueeNow) {
+        const x0 = Math.max(0, Math.min(state.marqueeStart.x, state.marqueeNow.x));
+        const x1 = Math.min(state.width - 1, Math.max(state.marqueeStart.x, state.marqueeNow.x));
+        const y0 = Math.max(0, Math.min(state.marqueeStart.y, state.marqueeNow.y));
+        const y1 = Math.min(state.height - 1, Math.max(state.marqueeStart.y, state.marqueeNow.y));
+        for (let y = y0; y <= y1; y++) {
+          for (let x = x0; x <= x1; x++) {
+            const idx = y * state.width + x;
+            if (state.albedo[idx * 4 + 3] > 0) state.selection[idx] = state.selSubtract ? 0 : 1;
+          }
+        }
+        state.marqueeStart = state.marqueeNow = null;
+        updateSelectionCount();
+        drawOverlay();
+      }
+      state.draggingLight = false;
+      state.panning = false;
+      state.selecting = false;
+    });
+
+    $("viewport").addEventListener("wheel", (e) => {
+      if (!state.albedo) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.25 : 0.8;
+      state.zoom = Math.max(0.25, Math.min(32, state.zoom * factor));
+      drawCanvas();
+    }, { passive: false });
+
+    // Drag & drop PNGs
+    $("viewport").addEventListener("dragover", (e) => { e.preventDefault(); $("viewport").classList.add("drag-over"); });
+    $("viewport").addEventListener("dragleave", () => $("viewport").classList.remove("drag-over"));
+    $("viewport").addEventListener("drop", async (e) => {
+      e.preventDefault();
+      $("viewport").classList.remove("drag-over");
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      const img = await decodeImageFile(file);
+      setAlbedo(img.width, img.height, img.data, file.name);
+    });
+
+    // ---- Export helpers ----
+    function downloadRgbaPng(rgba, suffix) {
+      if (!rgba) return;
+      const c = document.createElement("canvas");
+      c.width = state.width; c.height = state.height;
+      c.getContext("2d").putImageData(new ImageData(rgba, state.width, state.height), 0, 0);
+      c.toBlob((blob) => {
+        const a = document.createElement("a");
+        const stem = state.filename.replace(/\.[^.]+$/, "");
+        a.href = URL.createObjectURL(blob);
+        a.download = `${stem}_${suffix}.png`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+      }, "image/png");
+    }
+
+    function updateCliPreview() {
+      const args = [
+        "bin\\lighter.exe pack",
+        `"${state.filename}"`,
+        "--out-dir out",
+        `--preset ${$("sel-preset").value}`,
+        `--shape ${$("inp-shape").value}`,
+        `--strength ${$("inp-strength").value}`,
+        `--smooth ${$("inp-smooth").value}`,
+        `--facets ${$("inp-facets").value}`,
+      ];
+      if (!$("chk-merge").checked) args.push("--no-merge");
+      if (!$("chk-perceptual").checked) args.push("--exact-rgb");
+      if ($("chk-invert-y").checked) args.push("--invert-y");
+      if ($("chk-manual-angle").checked) args.push(`--light-angle ${$("inp-manual-angle").value}`);
+      if (Number($("inp-light-inf").value) !== 60) args.push(`--light-influence ${$("inp-light-inf").value}`);
+      if (state.hints.normal_groups.length + state.hints.mask_groups.length > 0) args.push("--hints hints.json");
+      $("cli-preview").textContent = args.join(" ");
+    }
+
+    // ---- Wire UI Controls ----
+    for (const btn of $("inspector-tabs").querySelectorAll("button")) {
+      btn.onclick = () => {
+        for (const b of $("inspector-tabs").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+        for (const p of document.querySelectorAll(".pane")) p.classList.toggle("active", p.id === `pane-${btn.dataset.tab}`);
+      };
+    }
+    for (const btn of $("view-switch").querySelectorAll("button")) {
+      btn.onclick = () => {
+        state.view = btn.dataset.view;
+        for (const b of $("view-switch").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+        if (state.view === "delit") runWasmDelightAndRelight();
+        else drawCanvas();
+      };
+    }
+    for (const btn of $("mod-target").querySelectorAll("button")) {
+      btn.onclick = () => {
+        state.modTarget = btn.dataset.target;
+        for (const b of $("mod-target").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+        $("sec-normal-edit").classList.toggle("hidden", state.modTarget !== "normal");
+        $("sec-mask-edit").classList.toggle("hidden", state.modTarget !== "mask");
+      };
+    }
+    for (const btn of $("mod-tool").querySelectorAll("button")) {
+      btn.onclick = () => {
+        state.modTool = btn.dataset.tool;
+        for (const b of $("mod-tool").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+      };
+    }
+    for (const btn of $("dir-grid").querySelectorAll("button")) {
+      btn.onclick = () => { state.selectedDir = btn.dataset.dir; syncDirButtons(); drawNormalSphere(); };
+    }
+
+    function bindRange(id, outId, cb) {
+      $(id).addEventListener("input", () => {
+        $(outId).textContent = $(id).value;
+        cb();
+      });
+    }
+    bindRange("inp-lz", "out-lz", runWasmDelightAndRelight);
+    bindRange("inp-falloff", "out-falloff", runWasmDelightAndRelight);
+    bindRange("inp-brightness", "out-brightness", runWasmDelightAndRelight);
+    bindRange("inp-ambient", "out-ambient", runWasmDelightAndRelight);
+    bindRange("inp-mask-mix", "out-mask-mix", runWasmDelightAndRelight);
+    bindRange("inp-delight-angle", "out-delight-angle", () => { $("chk-delight-auto").checked = false; runWasmDelightAndRelight(); });
+    bindRange("inp-delight-inf", "out-delight-inf", runWasmDelightAndRelight);
+    bindRange("inp-shape", "out-shape", runWasmNormal);
+    bindRange("inp-strength", "out-strength", runWasmNormal);
+    bindRange("inp-smooth", "out-smooth", runWasmNormal);
+    bindRange("inp-facets", "out-facets", runWasmNormal);
+    bindRange("inp-light-inf", "out-light-inf", runWasmNormal);
+    bindRange("inp-m-str", "out-m-str", runWasmMask);
+    bindRange("inp-m-floor", "out-m-floor", runWasmMask);
+    bindRange("inp-m-ceil", "out-m-ceil", runWasmMask);
+    bindRange("inp-m-cav", "out-m-cav", runWasmMask);
+    bindRange("inp-hint-tilt", "out-hint-tilt", drawNormalSphere);
+    bindRange("inp-hint-bright", "out-hint-bright", () => {});
+
+    $("sel-preset").onchange = () => {
+      const d = PRESET_DEFAULTS[$("sel-preset").value];
+      $("inp-shape").value = String(d.shape); $("out-shape").textContent = String(d.shape);
+      $("inp-smooth").value = String(d.smooth); $("out-smooth").textContent = String(d.smooth);
+      $("inp-facets").value = String(d.facets); $("out-facets").textContent = String(d.facets);
+      runWasmNormal();
+    };
+    $("chk-merge").onchange = runWasmNormal;
+    $("chk-perceptual").onchange = runWasmNormal;
+    $("chk-manual-angle").onchange = () => {
+      $("inp-manual-angle").disabled = !$("chk-manual-angle").checked;
+      runWasmNormal();
+    };
+    $("inp-manual-angle").oninput = runWasmNormal;
+    $("chk-invert-y").onchange = () => { drawNormalSphere(); runWasmNormal(); };
+    $("chk-hide-bg").onchange = () => { runWasmNormal(); runWasmMask(); };
+    $("inp-bg-color").oninput = () => { if ($("chk-hide-bg").checked) { runWasmNormal(); runWasmMask(); } };
+    $("inp-light-color").oninput = runWasmDelightAndRelight;
+    $("chk-delight").onchange = runWasmDelightAndRelight;
+    $("chk-delight-auto").onchange = () => { runWasmEstimate(); runWasmDelightAndRelight(); };
+    $("chk-mask-rel").onchange = () => {
+      const rel = $("chk-mask-rel").checked;
+      $("inp-hint-bright").min = rel ? "-100" : "0";
+      $("inp-hint-bright").value = rel ? "-25" : "50";
+      $("out-hint-bright").textContent = $("inp-hint-bright").value;
+    };
+
+    $("btn-light-white").onclick = () => { $("inp-light-color").value = "#ffffff"; runWasmDelightAndRelight(); };
+    $("btn-light-gas").onclick = () => { $("inp-light-color").value = "#ffb85c"; runWasmDelightAndRelight(); };
+    $("btn-light-crimson").onclick = () => { $("inp-light-color").value = "#ff4d5e"; runWasmDelightAndRelight(); };
+    $("btn-light-quartz").onclick = () => { $("inp-light-color").value = "#8fd3ff"; runWasmDelightAndRelight(); };
+    $("btn-center-light").onclick = () => { state.lightX = Math.round(state.width / 2); state.lightY = Math.round(state.height / 2); runWasmDelightAndRelight(); };
+    $("btn-zoom-in").onclick = () => { state.zoom = Math.min(32, state.zoom * 1.5); drawCanvas(); };
+    $("btn-zoom-out").onclick = () => { state.zoom = Math.max(0.25, state.zoom / 1.5); drawCanvas(); };
+    $("btn-zoom-fit").onclick = fitView;
+    $("btn-regen-normal").onclick = runWasmNormal;
+    $("btn-regen-mask").onclick = runWasmMask;
+    for (const b of $("sample-switch").querySelectorAll("button")) {
+      b.onclick = () => loadBundledSample(b.dataset.sample);
+    }
+    $("btn-detect-bg").onclick = () => {
+      if (!state.albedo) return;
+      const r = state.albedo[0], g = state.albedo[1], b = state.albedo[2];
+      $("inp-bg-color").value = "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+      $("chk-hide-bg").checked = true;
+      runWasmNormal(); runWasmMask();
+    };
+
+    $("btn-fill-holes").onclick = fillSelectionHoles;
+    $("btn-sel-clear").onclick = () => { if (!state.selection) return; pushSelectionUndo(); state.selection.fill(0); updateSelectionCount(); drawOverlay(); };
+    $("btn-sel-undo").onclick = () => {
+      if (!state.selUndo.length) return;
+      state.selection = state.selUndo.pop();
+      $("btn-sel-undo").disabled = state.selUndo.length === 0;
+      updateSelectionCount(); drawOverlay();
+    };
+    $("btn-hint-apply-n").onclick = () => addNormalHint(state.selectedDir);
+    $("btn-hint-avg").onclick = () => addNormalHint("Auto");
+    $("btn-hint-apply-m").onclick = addMaskHint;
+    $("btn-hints-clear").onclick = () => { state.hints.normal_groups = []; state.hints.mask_groups = []; renderHintList(); applyHintsAndRender(); };
+    $("btn-hints-export").onclick = () => {
+      const blob = new Blob([JSON.stringify(state.hints, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${state.filename.replace(/\.[^.]+$/, "")}_hints.json`;
+      a.click();
+    };
+    $("btn-hints-import").onclick = () => $("file-hints").click();
+    $("file-hints").onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      state.hints = JSON.parse(await f.text());
+      renderHintList();
+      applyHintsAndRender();
+    };
+
+    async function pickAlbedo() {
+      if (window.showOpenFilePicker) {
+        try {
+          const [handle] = await window.showOpenFilePicker({ types: [{ description: "Images", accept: { "image/*": [".png", ".webp", ".jpg"] } }] });
+          state.albedoHandle = handle;
+          const f = await handle.getFile();
+          state.albedoLastMod = f.lastModified;
+          const img = await decodeImageFile(f);
+          setAlbedo(img.width, img.height, img.data, f.name);
+          return;
+        } catch (err) {
+          if (err?.name === "AbortError") return;
+        }
+      }
+      $("file-albedo").click();
+    }
+    $("btn-load-albedo").onclick = pickAlbedo;
+    $("btn-load-albedo-2").onclick = pickAlbedo;
+    $("file-albedo").onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      state.albedoHandle = null;
+      const img = await decodeImageFile(f);
+      setAlbedo(img.width, img.height, img.data, f.name);
+    };
+    $("btn-load-normal").onclick = () => $("file-normal").click();
+    $("file-normal").onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f || !state.albedo) return;
+      const img = await decodeImageFile(f);
+      if (img.width !== state.width || img.height !== state.height) return alert("Normal map dimensions must match albedo.");
+      state.baseNormal = new Uint8ClampedArray(img.data);
+      $("info-normal").textContent = `Normal: ${f.name}`;
+      applyHintsAndRender();
+    };
+    $("btn-load-mask").onclick = () => $("file-mask").click();
+    $("file-mask").onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f || !state.albedo) return;
+      const img = await decodeImageFile(f);
+      if (img.width !== state.width || img.height !== state.height) return alert("Light mask dimensions must match albedo.");
+      state.baseMask = new Uint8ClampedArray(img.data);
+      $("info-mask").textContent = `Mask: ${f.name}`;
+      applyHintsAndRender();
+    };
+
+    $("btn-watch").onclick = () => {
+      state.watchOn = !state.watchOn;
+      $("btn-watch").textContent = `Watch: ${state.watchOn ? "On" : "Off"}`;
+      $("btn-watch").classList.toggle("active", state.watchOn);
+      if (state.watchTimer) { clearInterval(state.watchTimer); state.watchTimer = null; }
+      if (state.watchOn) {
+        state.watchTimer = setInterval(async () => {
+          if (!state.albedoHandle) return;
+          try {
+            const f = await state.albedoHandle.getFile();
+            if (f.lastModified !== state.albedoLastMod) {
+              state.albedoLastMod = f.lastModified;
+              const img = await decodeImageFile(f);
+              setAlbedo(img.width, img.height, img.data, f.name);
+            }
+          } catch {}
+        }, 800);
+      }
+    };
+
+    $("btn-export-normal").onclick = () => downloadRgbaPng(state.normal, "normal");
+    $("btn-export-mask").onclick = () => downloadRgbaPng(state.mask, "mask");
+    $("btn-export-delit").onclick = () => { runWasmDelightAndRelight(); downloadRgbaPng(state.delit, "delit"); };
+    $("btn-export-lit").onclick = () => downloadRgbaPng(state.lit, "lit");
+    $("btn-copy-cli").onclick = () => navigator.clipboard?.writeText($("cli-preview").textContent);
+
+    window.addEventListener("keydown", (e) => {
+      if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+      if (e.code === "Space") { state.spaceHeld = true; e.preventDefault(); }
+      else if (e.key === "f" || e.key === "F") { $("chk-follow").checked = !$("chk-follow").checked; }
+      else if (e.key === "w" || e.key === "W") { document.querySelector('#mod-tool button[data-tool="wand"]').click(); }
+      else if (e.key === "b" || e.key === "B") { document.querySelector('#mod-tool button[data-tool="pencil"]').click(); }
+      else if (e.key === "m" || e.key === "M") { document.querySelector('#mod-tool button[data-tool="marquee"]').click(); }
+      else if (e.key === "Escape") { document.querySelector('#mod-tool button[data-tool="off"]').click(); }
+    });
+    window.addEventListener("keyup", (e) => { if (e.code === "Space") state.spaceHeld = false; });
+
+    syncDirButtons();
+    drawNormalSphere();
+    initWasm().then(() => loadBundledSample("knight")).catch((err) => {
+      $("wasm-badge").textContent = "WASM Load Error";
+      $("wasm-badge").style.color = "var(--danger)";
+      console.error(err);
+    });
+  </script>
+</body>
+</html>

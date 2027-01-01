@@ -1,0 +1,573 @@
+namespace lighter
+
+priv fn make_img(width: u32, move bytes: Vec<u8>) -> PixelBuffer {
+    let height = (bytes.len() / 4 / width.to_u64()).to_u32()
+    PixelBuffer { width, height, data: bytes }
+}
+
+priv fn push_rgba(mut v: Vec<u8>, r: u8, g: u8, b: u8, a: u8) {
+    v.push(r)
+    v.push(g)
+    v.push(b)
+    v.push(a)
+}
+
+test "perceptual segmentation groups close colors and stops at contrast, alpha, and gaps" {
+    let bytes: Vec<u8> = []
+    push_rgba(mut bytes, 96, 96, 96, 255)
+    push_rgba(mut bytes, 100, 100, 100, 255)
+    push_rgba(mut bytes, 116, 116, 116, 255)
+    push_rgba(mut bytes, 116, 116, 116, 180)
+    push_rgba(mut bytes, 116, 116, 116, 0)
+    push_rgba(mut bytes, 116, 116, 116, 180)
+    let src = make_img(6, move bytes)
+
+    let p = segment_source(src, .Perceptual, false, 0, 0, 0) catch { _ => { assert(false); return } }
+    assert(p.labels[0] == 0)
+    assert(p.labels[1] == 0)
+    assert(p.labels[2] == 1)
+    assert(p.labels[3] == 2)
+    assert(p.labels[4] == -1)
+    assert(p.labels[5] == 3)
+    assert(std.f64.abs(p.clusters[0].value - 98.0 / 255.0) < 0.000001)
+
+    let e = segment_source(src, .ExactRgb, false, 0, 0, 0) catch { _ => { assert(false); return } }
+    assert(e.labels[0] == 0)
+    assert(e.labels[1] == 1)
+    assert(e.labels[2] == 2)
+    assert(e.labels[3] == 2)
+    assert(e.labels[4] == -1)
+    assert(e.labels[5] == 3)
+}
+
+test "perceptual segmentation limits growth across weak gradient ramp" {
+    let ramp: [u8; 6] = [96, 104, 112, 120, 128, 136]
+    let bytes: Vec<u8> = []
+    for i in 0u64..6 {
+        let v = ramp[i]
+        push_rgba(mut bytes, v, v, v, 255)
+    }
+    let src = make_img(6, move bytes)
+    let seg = segment_source(src, .Perceptual, false, 0, 0, 0) catch { _ => { assert(false); return } }
+    assert(seg.labels[0] == seg.labels[1])
+    assert(seg.labels[0] != seg.labels[5])
+}
+
+test "facets split small sprite independently of transparent padding" {
+    let size: u32 = 8
+    let bytes: Vec<u8> = []
+    for _i in 0u64..64 {
+        push_rgba(mut bytes, 100, 100, 100, 255)
+    }
+    let src = make_img(size, move bytes)
+    let opts_flat = NormalOptions {
+        shape_strength: 200.0
+        smoothing: 0
+        merge_outlines: false
+        facets: 0.0
+    }
+    let opts_faceted = NormalOptions {
+        shape_strength: 200.0
+        smoothing: 0
+        merge_outlines: false
+        facets: 100.0
+    }
+    let flat = generate_normal_map(src, opts_flat) catch { _ => { assert(false); return } }
+    let faceted = generate_normal_map(src, opts_faceted) catch { _ => { assert(false); return } }
+
+    let differs = false
+    for i in 0u64..flat.data.len() {
+        if flat.data[i] != faceted.data[i] {
+            differs = true
+        }
+    }
+    assert(differs)
+
+    let pad: u64 = 12
+    let w = size.to_u64() + 2 * pad
+    let padded_data = Vec.filled<u8>(w * w * 4, 0)
+    for y in 0u64..size.to_u64() {
+        for x in 0u64..size.to_u64() {
+            let s = (y * size.to_u64() + x) * 4
+            let d = ((y + pad) * w + (x + pad)) * 4
+            padded_data[d] = src.data[s]
+            padded_data[d + 1] = src.data[s + 1]
+            padded_data[d + 2] = src.data[s + 2]
+            padded_data[d + 3] = src.data[s + 3]
+        }
+    }
+    let padded = PixelBuffer { width: w.to_u32(), height: w.to_u32(), data: padded_data }
+    let padded_out = generate_normal_map(padded, opts_faceted) catch { _ => { assert(false); return } }
+    for y in 0u64..size.to_u64() {
+        for x in 0u64..size.to_u64() {
+            let s = (y * size.to_u64() + x) * 4
+            let d = ((y + pad) * w + (x + pad)) * 4
+            assert(padded_out.data[d] == faceted.data[s])
+            assert(padded_out.data[d + 1] == faceted.data[s + 1])
+            assert(padded_out.data[d + 2] == faceted.data[s + 2])
+            assert(padded_out.data[d + 3] == faceted.data[s + 3])
+        }
+    }
+}
+
+test "zero normal strength produces flat normal and preserves alpha for every preset" {
+    let bytes: Vec<u8> = []
+    push_rgba(mut bytes, 32, 64, 96, 255)
+    push_rgba(mut bytes, 220, 120, 60, 128)
+    push_rgba(mut bytes, 80, 160, 240, 0)
+    push_rgba(mut bytes, 0, 0, 0, 255)
+    let src = make_img(2, move bytes)
+
+    let presets: [Preset; 4] = [.Architecture, .Character, .Object, .Terrain]
+    for pi in 0u64..4 {
+        let opts = default_normal_options(presets[pi])
+        let zero_opts = NormalOptions {
+            preset: opts.preset
+            shape_strength: opts.shape_strength
+            normal_strength: 0.0
+            smoothing: opts.smoothing
+            facets: opts.facets
+        }
+        let out = generate_normal_map(src, zero_opts) catch { _ => { assert(false); return } }
+        for i in 0u64..4 {
+            let at = i * 4
+            assert(out.data[at] == 128)
+            assert(out.data[at + 1] == 128)
+            assert(out.data[at + 2] == 255)
+            assert(out.data[at + 3] == src.data[at + 3])
+        }
+    }
+}
+
+test "invert_y flips only green channel and keeps finite unit normals" {
+    let bytes: Vec<u8> = []
+    for i in 0u64..9 {
+        let u = i.to_u8()
+        push_rgba(mut bytes, u * 25, u * 15, u * 10, 255)
+    }
+    let src = make_img(3, move bytes)
+    let base = NormalOptions {
+        preset: .Architecture
+        merge_outlines: false
+        smoothing: 0
+        facets: 20.0
+    }
+    let flipped = NormalOptions {
+        preset: .Architecture
+        merge_outlines: false
+        smoothing: 0
+        facets: 20.0
+        invert_y: true
+    }
+    let n1 = generate_normal_map(src, base) catch { _ => { assert(false); return } }
+    let n2 = generate_normal_map(src, flipped) catch { _ => { assert(false); return } }
+    for i in 0u64..9 {
+        let at = i * 4
+        assert(n1.data[at] == n2.data[at])
+        assert(n1.data[at + 2] == n2.data[at + 2])
+        let sum_g = n1.data[at + 1].to_i32() + n2.data[at + 1].to_i32()
+        let diff_g = if sum_g >= 255 { sum_g - 255 } else { 255 - sum_g }
+        assert(diff_g <= 1)
+        let vx = (n1.data[at].to_f64() / 255.0) * 2.0 - 1.0
+        let vy = (n1.data[at + 1].to_f64() / 255.0) * 2.0 - 1.0
+        let vz = (n1.data[at + 2].to_f64() / 255.0) * 2.0 - 1.0
+        let len = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+        assert(std.f64.abs(len - 1.0) < 0.015)
+    }
+}
+
+test "architecture aligns straight wall edges across brick colors and preserves openings" {
+    let w: u64 = 48
+    let h: u64 = 16
+    let bytes = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let v: u8 = if y < 5 {
+                if (x % 8) < 2 { 64 } else { 150 }
+            } else {
+                95
+            }
+            let a: u8 = if x == 23 || y == 0 { 0 } else { 255 }
+            push_rgba(mut bytes, v, v, v, a)
+        }
+    }
+    let src = PixelBuffer { width: 48, height: 16, data: bytes }
+    let opts = NormalOptions {
+        preset: .Architecture
+        shape_strength: 100.0
+        smoothing: 1
+        facets: 20.0
+        use_manual_light_angle: true
+        painted_light_angle: 135.0
+    }
+    let n = generate_normal_map(src, opts) catch { _ => { assert(false); return } }
+    let i_a = (1 * w + 2) * 4
+    let i_b = (1 * w + 9) * 4
+    let i_c = (1 * w + 26) * 4
+    let i_gap = (1 * w + 23) * 4
+    assert(n.data[i_a + 1] > 128)
+    for c in 0u64..4 {
+        assert(n.data[i_a + c] == n.data[i_b + c])
+        assert(n.data[i_a + c] == n.data[i_c + c])
+    }
+    assert(n.data[i_gap + 3] == 0)
+}
+
+test "light mask darkens enclosed cavity while preserving alpha" {
+    let bytes: Vec<u8> = []
+    for i in 0u64..9 {
+        if i == 4 {
+            push_rgba(mut bytes, 32, 32, 32, 128)
+        } else {
+            push_rgba(mut bytes, 200, 200, 200, 255)
+        }
+    }
+    let src = make_img(3, move bytes)
+    let m = generate_light_mask(src, default_mask_options()) catch { _ => { assert(false); return } }
+    assert(m.data[16] == 13)
+    assert(m.data[17] == 13)
+    assert(m.data[18] == 13)
+    assert(m.data[19] == 128)
+    assert(m.data[0] == 255)
+    assert(m.data[3] == 255)
+
+    let no_cav = MaskOptions { cavity: 0.0 }
+    let m2 = generate_light_mask(src, no_cav) catch { _ => { assert(false); return } }
+    assert(m2.data[16] == 20)
+    assert(m2.data[19] == 128)
+}
+
+test "relighting masks direct light while preserving ambient and alpha" {
+    let a_bytes: Vec<u8> = []
+    push_rgba(mut a_bytes, 128, 64, 32, 128)
+    let n_bytes: Vec<u8> = []
+    push_rgba(mut n_bytes, 128, 128, 255, 255)
+    let blk_bytes: Vec<u8> = []
+    push_rgba(mut blk_bytes, 0, 0, 0, 255)
+    let tr_bytes: Vec<u8> = []
+    push_rgba(mut tr_bytes, 0, 0, 0, 0)
+
+    let albedo = make_img(1, move a_bytes)
+    let normal = make_img(1, move n_bytes)
+    let black = make_img(1, move blk_bytes)
+    let transp = make_img(1, move tr_bytes)
+
+    let light = LightOptions { x: 0.0, y: 0.0, height: 1.0 }
+    let full = render_lighting(albedo, .Some(normal.clone()), light, .None) catch { _ => { assert(false); return } }
+    let masked = render_lighting(albedo, .Some(normal.clone()), light, .Some(black.clone())) catch { _ => { assert(false); return } }
+    let partial = render_lighting(
+        albedo,
+        .Some(normal.clone()),
+        LightOptions { x: 0.0, y: 0.0, height: 1.0, mask_strength: 50.0 },
+        .Some(black.clone()),
+    ) catch { _ => { assert(false); return } }
+    let zero_b = render_lighting(
+        albedo,
+        .Some(normal.clone()),
+        LightOptions { x: 0.0, y: 0.0, height: 1.0, brightness: 0.0 },
+        .None,
+    ) catch { _ => { assert(false); return } }
+    let zero_ms = render_lighting(
+        albedo,
+        .Some(normal.clone()),
+        LightOptions { x: 0.0, y: 0.0, height: 1.0, mask_strength: 0.0 },
+        .Some(black),
+    ) catch { _ => { assert(false); return } }
+    let with_tr = render_lighting(albedo, .Some(normal), light, .Some(transp)) catch { _ => { assert(false); return } }
+
+    for c in 0u64..4 {
+        assert(masked.data[c] == zero_b.data[c])
+        assert(full.data[c] == zero_ms.data[c])
+        assert(full.data[c] == with_tr.data[c])
+    }
+    assert(masked.data[3] == 128)
+    assert(masked.data[0] < partial.data[0])
+    assert(partial.data[0] < full.data[0])
+}
+
+test "relighting responds to upward normal and invert_y" {
+    let a_bytes: Vec<u8> = []
+    push_rgba(mut a_bytes, 128, 64, 32, 128)
+    let n_bytes: Vec<u8> = []
+    push_rgba(mut n_bytes, 128, 255, 128, 255)
+    let albedo = make_img(1, move a_bytes)
+    let normal = make_img(1, move n_bytes)
+
+    let above = render_lighting(
+        albedo,
+        .Some(normal.clone()),
+        LightOptions { x: 0.0, y: -4.0, height: 1.0, brightness: 100.0, ambient: 0.0 },
+        .None,
+    ) catch { _ => { assert(false); return } }
+    let below = render_lighting(
+        albedo,
+        .Some(normal.clone()),
+        LightOptions { x: 0.0, y: 4.0, height: 1.0, brightness: 100.0, ambient: 0.0 },
+        .None,
+    ) catch { _ => { assert(false); return } }
+    let flipped = render_lighting(
+        albedo,
+        .Some(normal),
+        LightOptions { x: 0.0, y: -4.0, height: 1.0, brightness: 100.0, ambient: 0.0, invert_y: true },
+        .None,
+    ) catch { _ => { assert(false); return } }
+
+    assert(above.data[0] > below.data[0])
+    assert(above.data[3] == 128)
+    for c in 0u64..4 {
+        assert(below.data[c] == flipped.data[c])
+    }
+}
+
+test "point light stays local on wider canvas" {
+    let narrow_bytes = Vec.with_capacity<u8>(129 * 4)
+    for _i in 0u64..129 {
+        push_rgba(mut narrow_bytes, 96, 96, 96, 255)
+    }
+    let wide_bytes = Vec.with_capacity<u8>(513 * 4)
+    for _i in 0u64..513 {
+        push_rgba(mut wide_bytes, 96, 96, 96, 255)
+    }
+    let narrow = PixelBuffer { width: 129, height: 1, data: narrow_bytes }
+    let wide = PixelBuffer { width: 513, height: 1, data: wide_bytes }
+
+    let opts = LightOptions { x: 0.0, y: 0.0, height: 32.0, ambient: 0.0 }
+    let rn = render_lighting(narrow, .None, opts, .None) catch { _ => { assert(false); return } }
+    let rw = render_lighting(wide, .None, opts, .None) catch { _ => { assert(false); return } }
+
+    for i in 0u64..rn.data.len() {
+        assert(rn.data[i] == rw.data[i])
+    }
+    assert(rw.data[64 * 4] < rw.data[0] / 2)
+
+    let moved = render_lighting(
+        narrow,
+        .None,
+        LightOptions { x: 128.0, y: 0.0, height: 32.0, ambient: 0.0 },
+        .None,
+    ) catch { _ => { assert(false); return } }
+    assert(moved.data[128 * 4] == rw.data[0])
+    assert(moved.data[0] == rw.data[128 * 4])
+}
+
+test "delight lifts surfaces facing away from painted light more than surfaces facing it" {
+    let a_bytes: Vec<u8> = []
+    push_rgba(mut a_bytes, 100, 100, 100, 255)
+    push_rgba(mut a_bytes, 100, 100, 100, 255)
+    let n_bytes: Vec<u8> = []
+    push_rgba(mut n_bytes, 37, 128, 218, 255)
+    push_rgba(mut n_bytes, 218, 128, 218, 255)
+    let albedo = make_img(2, move a_bytes)
+    let normal = make_img(2, move n_bytes)
+
+    let plain = render_lighting(
+        albedo,
+        .Some(normal.clone()),
+        LightOptions { brightness: 0.0, ambient: 50.0 },
+        .None,
+    ) catch { _ => { assert(false); return } }
+    let delit = render_lighting(
+        albedo,
+        .Some(normal.clone()),
+        LightOptions { brightness: 0.0, ambient: 50.0, has_delight: true, delight_angle: 180.0, delight_influence: 100.0 },
+        .None,
+    ) catch { _ => { assert(false); return } }
+    let off = render_lighting(
+        albedo,
+        .Some(normal.clone()),
+        LightOptions { brightness: 0.0, ambient: 50.0, has_delight: true, delight_angle: 180.0, delight_influence: 0.0 },
+        .None,
+    ) catch { _ => { assert(false); return } }
+
+    for i in 0u64..8 {
+        assert(off.data[i] == plain.data[i])
+    }
+    let lift0 = delit.data[0].to_i32() - plain.data[0].to_i32()
+    let lift1 = delit.data[4].to_i32() - plain.data[4].to_i32()
+    assert(lift0 >= 0)
+    assert(lift1 > lift0)
+
+    let mirrored = render_lighting(
+        albedo,
+        .Some(normal),
+        LightOptions { brightness: 0.0, ambient: 50.0, has_delight: true, delight_angle: 0.0, delight_influence: 100.0 },
+        .None,
+    ) catch { _ => { assert(false); return } }
+    assert(mirrored.data[0] == delit.data[4])
+    assert(mirrored.data[4] == delit.data[0])
+}
+
+test "painted light estimation, angle wrap, and continuous normals" {
+    let size: u64 = 24
+    let bytes = Vec.with_capacity<u8>(size * size * 4)
+    let half = size.to_f64() * 0.5
+    let r_lim = (half - 1.0) * (half - 1.0)
+    for y in 0u64..size {
+        for x in 0u64..size {
+            let dx = x.to_f64() - half + 0.5
+            let dy = y.to_f64() - half + 0.5
+            let inside = dx * dx + dy * dy < r_lim
+            let ramp = (-dx - dy) / size.to_f64() + 0.5
+            let pos = if ramp > 0.0 { ramp } else { 0.0 }
+            let shade = js_round(70.0 + 140.0 * pos)
+            let r = clamp_u8(shade)
+            let g = clamp_u8(shade * 0.8)
+            let b = clamp_u8(shade * 0.6)
+            push_rgba(mut bytes, r, g, b, if inside { 255 } else { 0 })
+        }
+    }
+    let src = PixelBuffer { width: 24, height: 24, data: bytes }
+    let est_opt = estimate_painted_light(src)
+    let .Some(est) = est_opt else {
+        assert(false)
+        return
+    }
+    assert(est.fit >= 0.45)
+
+    let auto_out = generate_normal_map(src, default_normal_options(.Object)) catch { _ => { assert(false); return } }
+    let manual_same = generate_normal_map(
+        src,
+        NormalOptions { use_manual_light_angle: true, painted_light_angle: est.angle },
+    ) catch { _ => { assert(false); return } }
+    for i in 0u64..auto_out.data.len() {
+        assert(auto_out.data[i] == manual_same.data[i])
+    }
+
+    // Azimuth wrapping: -45 == 315, 360 == 0, 450 == 90
+    let a_neg = generate_normal_map(src, NormalOptions { use_manual_light_angle: true, painted_light_angle: -45.0 }) catch { _ => { assert(false); return } }
+    let a_pos = generate_normal_map(src, NormalOptions { use_manual_light_angle: true, painted_light_angle: 315.0 }) catch { _ => { assert(false); return } }
+    for i in 0u64..a_neg.data.len() {
+        assert(a_neg.data[i] == a_pos.data[i])
+    }
+
+    let g_def = generate_normal_geometry(
+        src,
+        NormalOptions { use_manual_light_angle: true, painted_light_angle: 135.0 },
+    ) catch { _ => { assert(false); return } }
+    assert(g_def.continuous_directions.is_none())
+
+    let g_cont = generate_normal_geometry(
+        src,
+        NormalOptions { use_manual_light_angle: true, painted_light_angle: 135.0, include_continuous: true },
+    ) catch { _ => { assert(false); return } }
+    let .Some(cdirs) = g_cont.continuous_directions else {
+        assert(false)
+        return
+    }
+    assert(cdirs.len() == size * size * 3)
+    let top_idx = (4 * size + 12) * 3
+    let len = std.f64.sqrt(
+        cdirs[top_idx] * cdirs[top_idx]
+            + cdirs[top_idx + 1] * cdirs[top_idx + 1]
+            + cdirs[top_idx + 2] * cdirs[top_idx + 2],
+    )
+    assert(std.f64.abs(len - 1.0) < 0.0001)
+    assert(cdirs[top_idx + 1] > 0.1)
+}
+
+test "moonfell surface hints override normal directions and light masks" {
+    let n_bytes: Vec<u8> = []
+    push_rgba(mut n_bytes, 128, 128, 255, 255)
+    push_rgba(mut n_bytes, 128, 128, 255, 255)
+    push_rgba(mut n_bytes, 128, 128, 255, 0)
+    let n_buf = make_img(3, move n_bytes)
+
+    let groups: Vec<NormalHintGroup> = []
+    let p0: Vec<u32> = []
+    p0.push(0)
+    p0.push(2)
+    groups.push(NormalHintGroup { id: 1, direction: .Up, tilt: 45.0, pixels: move p0 })
+    let p1: Vec<u32> = []
+    p1.push(1)
+    groups.push(NormalHintGroup { id: 2, direction: .Right, tilt: 45.0, pixels: move p1 })
+
+    apply_normal_hints(mut n_buf, groups.view_of(), 100.0, false) catch { _ => { assert(false); return } }
+    // Pixel 0 tilted Up (+Y)
+    assert(n_buf.data[0] == 128)
+    assert(n_buf.data[1] > 200)
+    assert(n_buf.data[2] > 200)
+    // Pixel 1 tilted Right (+X)
+    assert(n_buf.data[4] > 200)
+    assert(n_buf.data[5] == 128)
+    // Transparent pixel 2 untouched
+    assert(n_buf.data[8] == 128)
+    assert(n_buf.data[9] == 128)
+    assert(n_buf.data[11] == 0)
+
+    let m_bytes: Vec<u8> = []
+    push_rgba(mut m_bytes, 100, 100, 100, 255)
+    push_rgba(mut m_bytes, 100, 100, 100, 255)
+    let m_buf = make_img(2, move m_bytes)
+    let m_groups: Vec<MaskHintGroup> = []
+    let mp0: Vec<u32> = []
+    mp0.push(0)
+    m_groups.push(MaskHintGroup { brightness: 20.0, relative: true, pixels: move mp0 })
+    let mp1: Vec<u32> = []
+    mp1.push(1)
+    m_groups.push(MaskHintGroup { brightness: 50.0, relative: false, pixels: move mp1 })
+    apply_mask_hints(mut m_buf, m_groups.view_of()) catch { _ => { assert(false); return } }
+    assert(m_buf.data[0] == 151)
+    assert(m_buf.data[4] == 128)
+}
+
+test "srgb encoder matches pow reference across full domain and boundaries" {
+    let enc = srgb_encoder()
+    assert(enc.encode(-0.5) == 0)
+    assert(enc.encode(0.0) == 0)
+    assert(enc.encode(1.0) == 255)
+    assert(enc.encode(2.5) == 255)
+    for i in 0u64..100001 {
+        let v = i.to_f64() / 100000.0
+        let fast = enc.encode(v)
+        let exact = linear_to_srgb_byte(v)
+        assert(fast == exact)
+    }
+}
+
+test "cached wasm prepared lighting matches one-shot relight and delight" {
+    let a_bytes: Vec<u8> = []
+    push_rgba(mut a_bytes, 180, 90, 50, 255)
+    push_rgba(mut a_bytes, 60, 140, 200, 255)
+    let n_bytes: Vec<u8> = []
+    push_rgba(mut n_bytes, 190, 160, 230, 255)
+    push_rgba(mut n_bytes, 90, 180, 240, 255)
+    let m_bytes: Vec<u8> = []
+    push_rgba(mut m_bytes, 220, 220, 220, 255)
+    push_rgba(mut m_bytes, 80, 80, 80, 255)
+
+    let h = lighter.web.pl_prep_create(
+        a_bytes.view_of(),
+        n_bytes.view_of(),
+        m_bytes.view_of(),
+        2,
+        1,
+        0,
+        0,
+    )
+    assert(h != 0u64)
+
+    let out_cached = Vec.filled<u8>(8, 0)
+    let out_oneshot = Vec.filled<u8>(8, 0)
+    let ok1 = lighter.web.pl_prep_relight(
+        h, 1.0, 0.0, 20.0, 250.0, 15.0, 100.0, 32.0, 0xFFB85C, 2, 135.0, 100.0, mut out_cached.items.slice_mut(0, 8),
+    )
+    let ok2 = lighter.web.pl_relight(
+        a_bytes.view_of(), n_bytes.view_of(), m_bytes.view_of(), 2, 1,
+        1.0, 0.0, 20.0, 250.0, 15.0, 100.0, 32.0, 0xFFB85C, 2, 135.0, 100.0, 0, mut out_oneshot.items.slice_mut(0, 8),
+    )
+    assert(ok1 == 1 && ok2 == 1)
+    for i in 0u64..8 {
+        assert(out_cached[i] == out_oneshot[i])
+    }
+
+    let d_cached = Vec.filled<u8>(8, 0)
+    let d_oneshot = Vec.filled<u8>(8, 0)
+    let ok3 = lighter.web.pl_prep_delight(h, 135.0, 100.0, 0, mut d_cached.items.slice_mut(0, 8))
+    let ok4 = lighter.web.pl_delight(a_bytes.view_of(), n_bytes.view_of(), 2, 1, 135.0, 100.0, 0, mut d_oneshot.items.slice_mut(0, 8))
+    assert(ok3 == 1 && ok4 == 1)
+    for i in 0u64..8 {
+        assert(d_cached[i] == d_oneshot[i])
+    }
+    assert(lighter.web.pl_prep_free(h) == 1)
+    assert(lighter.web.pl_prep_free(h) == 0)
+}

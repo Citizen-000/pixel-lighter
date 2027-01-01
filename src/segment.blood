@@ -1,0 +1,361 @@
+namespace lighter
+
+const REGION_DELTA_E_SQ: f64 = 100.0
+const EDGE_DELTA_E_SQ: f64 = 36.0
+const EDGE_ALPHA_STEP: i32 = 48
+const MAX_CACHED_LAB_COLORS: u64 = 4096
+const OUTLINE_DARKNESS: f64 = 0.24
+const OUTLINE_INTERIOR_RATIO: f64 = 0.15
+
+/// One 4-connected cluster of pixels with its representative luminance.
+pub struct Cluster {
+    pub pixels: Vec<u64>
+    pub value: f64
+}
+
+/// Result of segmenting a foreground sprite into 4-connected regions.
+pub struct SegmentedSource {
+    pub width: u64
+    pub height: u64
+    pub count: u64
+    pub fg: Vec<u8>
+    pub lum: Vec<f64>
+    pub labels: Vec<i32>
+    pub lo: f64
+    pub hi: f64
+    pub foreground_area: u64
+    pub clusters: Vec<Cluster>
+}
+
+priv fn pack_rgb(data: [u8], pixel: u64) -> u32 {
+    let at = pixel * 4
+    (data[at].to_u32() << 16) | (data[at + 1].to_u32() << 8) | data[at + 2].to_u32()
+}
+
+priv fn cached_lab(color: u32, lut: [f64], mut cache: Map<u32, Lab>) -> Lab {
+    if cache.get_view(color) is .Some(v) {
+        return Lab { l: v.l, a: v.a, b: v.b }
+    }
+    let r = ((color >> 16) & 255).to_u8()
+    let g = ((color >> 8) & 255).to_u8()
+    let b = (color & 255).to_u8()
+    let lab = rgb_to_lab(r, g, b, lut)
+    if cache.len() >= MAX_CACHED_LAB_COLORS {
+        cache = Map.new()
+    }
+    cache.insert(color, lab)
+    lab
+}
+
+priv fn can_grow_perceptual(
+    data: [u8],
+    seed: u64,
+    pixel: u64,
+    neighbor: u64,
+    lut: [f64],
+    mut cache: Map<u32, Lab>,
+) -> bool {
+    let ap = data[pixel * 4 + 3].to_i32()
+    let an = data[neighbor * 4 + 3].to_i32()
+    let da = if ap >= an { ap - an } else { an - ap }
+    if da >= EDGE_ALPHA_STEP {
+        return false
+    }
+    let nc = pack_rgb(data, neighbor)
+    let pc = pack_rgb(data, pixel)
+    if pc != nc {
+        let lp = cached_lab(pc, lut, mut cache)
+        let ln = cached_lab(nc, lut, mut cache)
+        if lab_dist_sq(lp, ln) > EDGE_DELTA_E_SQ {
+            return false
+        }
+    }
+    let sc = pack_rgb(data, seed)
+    if sc != nc {
+        let ls = cached_lab(sc, lut, mut cache)
+        let ln = cached_lab(nc, lut, mut cache)
+        if lab_dist_sq(ls, ln) > REGION_DELTA_E_SQ {
+            return false
+        }
+    }
+    true
+}
+
+priv fn can_grow_exact(data: [u8], seed: u64, neighbor: u64) -> bool {
+    let s = seed * 4
+    let n = neighbor * 4
+    data[s] == data[n] && data[s + 1] == data[n + 1] && data[s + 2] == data[n + 2]
+}
+
+/// Partition foreground pixels into 4-connected regions (ExactRgb or CIELAB Perceptual).
+pub fn segment_source(
+    albedo: PixelBuffer,
+    mode: RegionMode,
+    hide_bg: bool,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+) -> SegmentedSource fails { LighterError } {
+    albedo.validate()?
+    let w = albedo.width.to_u64()
+    let h = albedo.height.to_u64()
+    let n = w * h
+    let data = albedo.data.view_of()
+
+    let fg = Vec.filled<u8>(n, 0)
+    let lum = Vec.filled<f64>(n, 0.0)
+    let labels = Vec.filled<i32>(n, -1)
+
+    let foreground_area: u64 = 0
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+
+    for i in 0u64..n {
+        let k = i * 4
+        let is_bg_key = hide_bg && data[k] == bg_r && data[k + 1] == bg_g && data[k + 2] == bg_b
+        let is_fg = data[k + 3] > 0 && !is_bg_key
+        if is_fg {
+            fg[i] = 1
+        }
+        let lv = pixel_luminance(data, k)
+        lum[i] = lv
+        if is_fg {
+            foreground_area += 1
+            if lv < lo { lo = lv }
+            if lv > hi { hi = lv }
+        }
+    }
+
+    let perceptual = match mode {
+        .Perceptual => true
+        .ExactRgb => false
+    }
+    let lut = srgb_linear_lut()
+    let cache: Map<u32, Lab> = Map.new()
+    let queue = Vec.filled<u64>(n, 0)
+    let clusters: Vec<Cluster> = []
+
+    for i in 0u64..n {
+        if fg[i] == 0 || labels[i] >= 0 {
+            continue
+        }
+        let id = clusters.len().to_i32()
+        let head: u64 = 0
+        let tail: u64 = 1
+        queue[0] = i
+        labels[i] = id
+        let pixels: Vec<u64> = []
+        let lum_sum = 0.0
+
+        while head < tail {
+            let p = queue[head]
+            head += 1
+            pixels.push(p)
+            lum_sum += lum[p]
+            let x = p % w
+            let y = p / w
+
+            if x > 0 {
+                let nb = p - 1
+                if fg[nb] != 0 && labels[nb] < 0 {
+                    let ok = if perceptual {
+                        can_grow_perceptual(data, i, p, nb, lut.view_of(), mut cache)
+                    } else {
+                        can_grow_exact(data, i, nb)
+                    }
+                    if ok {
+                        labels[nb] = id
+                        queue[tail] = nb
+                        tail += 1
+                    }
+                }
+            }
+            if x + 1 < w {
+                let nb = p + 1
+                if fg[nb] != 0 && labels[nb] < 0 {
+                    let ok = if perceptual {
+                        can_grow_perceptual(data, i, p, nb, lut.view_of(), mut cache)
+                    } else {
+                        can_grow_exact(data, i, nb)
+                    }
+                    if ok {
+                        labels[nb] = id
+                        queue[tail] = nb
+                        tail += 1
+                    }
+                }
+            }
+            if y > 0 {
+                let nb = p - w
+                if fg[nb] != 0 && labels[nb] < 0 {
+                    let ok = if perceptual {
+                        can_grow_perceptual(data, i, p, nb, lut.view_of(), mut cache)
+                    } else {
+                        can_grow_exact(data, i, nb)
+                    }
+                    if ok {
+                        labels[nb] = id
+                        queue[tail] = nb
+                        tail += 1
+                    }
+                }
+            }
+            if y + 1 < h {
+                let nb = p + w
+                if fg[nb] != 0 && labels[nb] < 0 {
+                    let ok = if perceptual {
+                        can_grow_perceptual(data, i, p, nb, lut.view_of(), mut cache)
+                    } else {
+                        can_grow_exact(data, i, nb)
+                    }
+                    if ok {
+                        labels[nb] = id
+                        queue[tail] = nb
+                        tail += 1
+                    }
+                }
+            }
+        }
+
+        let cluster_val = if perceptual {
+            lum_sum / pixels.len().to_f64()
+        } else {
+            lum[i]
+        }
+        clusters.push(Cluster { pixels: move pixels, value: cluster_val })
+    }
+
+    SegmentedSource {
+        width: w
+        height: h
+        count: n
+        fg
+        lum
+        labels
+        lo
+        hi
+        foreground_area
+        clusters
+    }
+}
+
+/// 4-connected BFS silhouette distance from transparent edges or canvas border (starts at 1.0).
+pub fn silhouette_distance(seg: SegmentedSource) -> Vec<f64> {
+    let w = seg.width
+    let h = seg.height
+    let n = seg.count
+    let dist = Vec.filled<f64>(n, n.to_f64())
+    let queue = Vec.filled<u64>(n, 0)
+    let head: u64 = 0
+    let tail: u64 = 0
+
+    for i in 0u64..n {
+        if seg.fg[i] == 0 {
+            continue
+        }
+        let x = i % w
+        let y = i / w
+        let on_edge = x == 0
+            || x + 1 == w
+            || y == 0
+            || y + 1 == h
+            || seg.fg[i - 1] == 0
+            || seg.fg[i + 1] == 0
+            || seg.fg[i - w] == 0
+            || seg.fg[i + w] == 0
+        if on_edge {
+            dist[i] = 1.0
+            queue[tail] = i
+            tail += 1
+        }
+    }
+
+    while head < tail {
+        let p = queue[head]
+        head += 1
+        let next_d = dist[p] + 1.0
+        let x = p % w
+        let y = p / w
+        if x > 0 {
+            let nb = p - 1
+            if seg.fg[nb] != 0 && dist[nb] > next_d {
+                dist[nb] = next_d
+                queue[tail] = nb
+                tail += 1
+            }
+        }
+        if x + 1 < w {
+            let nb = p + 1
+            if seg.fg[nb] != 0 && dist[nb] > next_d {
+                dist[nb] = next_d
+                queue[tail] = nb
+                tail += 1
+            }
+        }
+        if y > 0 {
+            let nb = p - w
+            if seg.fg[nb] != 0 && dist[nb] > next_d {
+                dist[nb] = next_d
+                queue[tail] = nb
+                tail += 1
+            }
+        }
+        if y + 1 < h {
+            let nb = p + w
+            if seg.fg[nb] != 0 && dist[nb] > next_d {
+                dist[nb] = next_d
+                queue[tail] = nb
+                tail += 1
+            }
+        }
+    }
+
+    dist
+}
+
+/// Detect dark, thin outline clusters (luminance in bottom 24% and <15% interior pixels).
+pub fn detect_thin_outlines(seg: SegmentedSource) -> Vec<u8> {
+    let w = seg.width
+    let h = seg.height
+    let n = seg.count
+    let thin = Vec.filled<u8>(n, 0)
+    if seg.foreground_area == 0 {
+        return thin
+    }
+    let range = seg.hi - seg.lo
+    let max_val = seg.lo + range * OUTLINE_DARKNESS
+
+    for ci in 0u64..seg.clusters.len() {
+        let c_val = seg.clusters[ci].value
+        if c_val > max_val {
+            continue
+        }
+        let plen = seg.clusters[ci].pixels.len()
+        if plen == 0 {
+            continue
+        }
+        let interior: u64 = 0
+        for pi in 0u64..plen {
+            let p = seg.clusters[ci].pixels[pi]
+            let x = p % w
+            let y = p / w
+            if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                let lbl = seg.labels[p]
+                if seg.labels[p - 1] == lbl
+                    && seg.labels[p + 1] == lbl
+                    && seg.labels[p - w] == lbl
+                    && seg.labels[p + w] == lbl
+                {
+                    interior += 1
+                }
+            }
+        }
+        if interior.to_f64() / plen.to_f64() < OUTLINE_INTERIOR_RATIO {
+            for pi in 0u64..plen {
+                let p = seg.clusters[ci].pixels[pi]
+                thin[p] = 1
+            }
+        }
+    }
+    thin
+}

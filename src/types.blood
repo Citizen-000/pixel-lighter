@@ -1,0 +1,240 @@
+namespace lighter
+
+/// Maximum supported image dimension (matches @xprite/lighter).
+pub const MAX_IMAGE_DIMENSION: u32 = 32768
+/// Maximum supported pixel count (64M pixels).
+pub const MAX_IMAGE_PIXELS: u64 = 64000000
+
+/// Validation or decode error from the lighter core.
+pub struct LighterError {
+    pub msg: str
+}
+
+/// Straight-alpha RGBA pixel buffer, row-major (width * height * 4 bytes).
+pub struct PixelBuffer {
+    pub width: u32
+    pub height: u32
+    pub data: Vec<u8>
+}
+
+pub fn PixelBuffer.pixel_count(buf: PixelBuffer) -> u64 {
+    buf.width.to_u64() * buf.height.to_u64()
+}
+
+pub fn PixelBuffer.validate(buf: PixelBuffer) fails { LighterError } {
+    if buf.width == 0 || buf.width > MAX_IMAGE_DIMENSION {
+        fail LighterError { msg: "image width out of range (1..=32768)" }
+    }
+    if buf.height == 0 || buf.height > MAX_IMAGE_DIMENSION {
+        fail LighterError { msg: "image height out of range (1..=32768)" }
+    }
+    let count = buf.width.to_u64() * buf.height.to_u64()
+    if count > MAX_IMAGE_PIXELS {
+        fail LighterError { msg: "image exceeds 64,000,000 pixels" }
+    }
+    let expected = count * 4
+    if buf.data.len() != expected {
+        fail LighterError { msg: "pixel buffer byte length does not match width * height * 4" }
+    }
+}
+
+/// Normal-map generation presets controlling silhouette bevel and luminance weighting.
+@derive(Copy, Eq, std.Json)
+pub enum Preset {
+    Architecture
+    Character
+    Object
+    Terrain
+}
+
+/// Region segmentation strategy for 4-connected cluster growth.
+@derive(Copy, std.Json)
+pub enum RegionMode {
+    ExactRgb
+    Perceptual
+}
+
+/// Options for faceted normal-map generation.
+@derive(Copy, std.Json)
+pub struct NormalOptions {
+    pub preset: Preset = .Object
+    pub shape_strength: f64 = 100.0
+    pub normal_strength: f64 = 100.0
+    pub smoothing: u32 = 3
+    pub facets: f64 = 35.0
+    pub merge_outlines: bool = true
+    pub invert_y: bool = false
+    pub region_mode: RegionMode = .Perceptual
+    /// When `use_manual_light_angle` is false, automatically estimates painted light direction.
+    pub use_manual_light_angle: bool = false
+    /// Azimuth in degrees (0 = right, 90 = up), wrapped modulo 360.
+    pub painted_light_angle: f64 = 135.0
+    /// 0..100: how much shading is treated as painted light instead of geometry.
+    pub painted_light_influence: f64 = 60.0
+    /// Optional background color key masking (from Pixel Art Lighter v3.6.1).
+    pub hide_bg: bool = false
+    pub bg_r: u8 = 0
+    pub bg_g: u8 = 0
+    pub bg_b: u8 = 0
+    /// When true, also retains continuous pre-quantization directions in NormalGeometry.
+    pub include_continuous: bool = false
+}
+
+/// Returns preset-calibrated defaults matching @xprite/lighter.
+pub fn default_normal_options(preset: Preset) -> NormalOptions {
+    match preset {
+        .Architecture => NormalOptions {
+            preset: .Architecture
+            shape_strength: 100.0
+            smoothing: 1
+            facets: 20.0
+        }
+        .Character => NormalOptions {
+            preset: .Character
+            shape_strength: 65.0
+            smoothing: 2
+            facets: 15.0
+        }
+        .Object => NormalOptions {
+            preset: .Object
+            shape_strength: 100.0
+            smoothing: 3
+            facets: 35.0
+        }
+        .Terrain => NormalOptions {
+            preset: .Terrain
+            shape_strength: 110.0
+            smoothing: 3
+            facets: 50.0
+        }
+    }
+}
+
+/// Options for light-mask generation (albedo brightness + enclosed cavity darkening).
+@derive(Copy, std.Json)
+pub struct MaskOptions {
+    pub strength: f64 = 100.0
+    pub floor: f64 = 20.0
+    pub ceiling: f64 = 255.0
+    pub cavity: f64 = 35.0
+    pub region_mode: RegionMode = .ExactRgb
+    pub hide_bg: bool = false
+    pub bg_r: u8 = 0
+    pub bg_g: u8 = 0
+    pub bg_b: u8 = 0
+}
+
+pub fn default_mask_options() -> MaskOptions {
+    MaskOptions {}
+}
+
+/// Estimated directional light already painted into a 2D sprite.
+@derive(Copy, std.Json)
+pub struct PaintedLightEstimate {
+    /// Image-plane azimuth in degrees (0 = right, 90 = up).
+    pub angle: f64
+    /// Correlation fit in [0, 1]; higher values indicate stronger directional shading.
+    pub fit: f64
+}
+
+/// Directional delighting parameters for dividing out painted light before relighting.
+@derive(Copy, std.Json)
+pub struct Delight {
+    pub angle: f64
+    /// 0..100: blend from no correction to full Lambert division.
+    pub influence: f64
+}
+
+/// Point-light preview & relighting parameters.
+@derive(std.Json)
+pub struct LightOptions {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub height: f64 = 25.0
+    pub brightness: f64 = 250.0
+    pub ambient: f64 = 15.0
+    pub mask_strength: f64 = 100.0
+    /// Reference falloff distance in source pixels (32.0 matches @xprite/lighter).
+    pub falloff_radius: f64 = 32.0
+    pub color_r: u8 = 255
+    pub color_g: u8 = 255
+    pub color_b: u8 = 255
+    pub invert_y: bool = false
+    pub has_delight: bool = false
+    pub delight_angle: f64 = 135.0
+    pub delight_influence: f64 = 0.0
+}
+
+pub fn default_light_options(width: u32, height: u32) -> LightOptions {
+    LightOptions {
+        x: width.to_f64() * 0.5
+        y: height.to_f64() * 0.5
+    }
+}
+
+/// Surface direction override mode (adapted from Pixel Art Lighter v3.6.1).
+@derive(Copy, std.Json)
+pub enum HintDirection {
+    None
+    Front
+    Up
+    Down
+    Left
+    Right
+    UpLeft
+    UpRight
+    DownLeft
+    DownRight
+    /// Adjusts existing normal tilts by (tilt - base_tilt) degrees while keeping azimuth.
+    Existing
+    /// Averages existing normals across the group (or uses explicit average vector + tilt).
+    Auto
+    /// Quantized facet average across the group.
+    Facet
+}
+
+/// One JSON-serializable normal-override region (from Pixel Art Lighter v3.6.1).
+@derive(std.Json)
+pub struct NormalHintGroup {
+    pub id: u32 = 1
+    pub direction: HintDirection = .None
+    pub tilt: f64 = 45.0
+    pub base_tilt: f64 = 45.0
+    pub has_average: bool = false
+    pub avg_x: f64 = 0.0
+    pub avg_y: f64 = 0.0
+    pub avg_z: f64 = 1.0
+    /// Flat pixel indices (y * width + x) belonging to this override group.
+    pub pixels: Vec<u32> = []
+}
+
+/// One JSON-serializable light-mask override region (from Pixel Art Lighter v3.6.1).
+@derive(std.Json)
+pub struct MaskHintGroup {
+    /// Percentage: -100..100 when relative, 0..100 when fixed.
+    pub brightness: f64 = 0.0
+    pub relative: bool = true
+    /// Flat pixel indices (y * width + x) belonging to this mask adjustment.
+    pub pixels: Vec<u32> = []
+}
+
+/// Persisted hint edits (`hints.json`) shared identically between CLI and browser UI.
+@derive(std.Json)
+pub struct HintSet {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub normal_groups: Vec<NormalHintGroup> = []
+    pub mask_groups: Vec<MaskHintGroup> = []
+}
+
+/// Rich intermediate geometry produced by normal-map generation.
+pub struct NormalGeometry {
+    pub normal_map: PixelBuffer
+    pub directions: Vec<f64>
+    pub continuous_directions: Option<Vec<f64>>
+    pub height_field: Vec<f64>
+    pub silhouette_distance: Vec<f64>
+    pub thin_outline: Vec<u8>
+    pub light_signal: Vec<f64>
+    pub painted_light: Option<PaintedLightEstimate>
+}

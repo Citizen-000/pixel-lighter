@@ -1,0 +1,602 @@
+namespace lighter
+
+const SOLID_ALPHA: u8 = 128
+const MIN_VISIBLE_CHANNEL: u8 = 20
+const CONTOUR_DEPTH: f64 = 4.0
+const DISTANCE_CAP: f64 = 7.0
+const SMOOTH_CENTER_WEIGHT: f64 = 2.0
+const MIN_SLOPE: f64 = 0.15
+const MIN_COMPONENT_PIXELS: u64 = 24
+const MIN_FIT_PIXELS: u64 = 40
+const MIN_GROUP_PIXELS: u64 = 8
+const CHROMA_STEPS: f64 = 16.0
+const CHROMA_BUCKETS: u64 = 17
+const TONE_STEPS: u64 = 32
+const MIN_TONE_PIXELS: u32 = 2
+const MIN_TONES: u64 = 3
+const MIN_CONTRAST: f64 = 0.025
+const MIN_FIT: f64 = 0.3
+const MIN_OPPOSITE_MARGIN: f64 = 0.12
+const MIN_COMPONENT_FIT: f64 = 0.25
+const MAX_HOLDOUT_DRIFT: f64 = 45.0
+const MAX_COMPONENT_DRIFT: f64 = 75.0
+const HOLDOUT_COUNT: u64 = 4
+const MIN_TILE_SIZE: u64 = 4
+const TILES_PER_SPRITE: f64 = 5.0
+const BLOCK_ROW_STEP: u64 = 7
+const ANGLE_STEP: u64 = 5
+const ANGLE_COUNT: u64 = 72
+const MAX_ESTIMATE_PIXELS: u64 = 1048576
+const MAX_SAMPLES: u64 = 8192
+const FIT_EPSILON: f64 = 0.000000001
+const SQRT2: f64 = 1.4142135623730951
+const RAD_PER_DEG: f64 = 0.017453292519943295
+
+const SIGNAL_RADIUS_SCALE: f64 = 4.0
+const SIGNAL_MIN_RADIUS: i64 = 2
+const SIGNAL_MAX_RADIUS: i64 = 12
+
+@derive(Copy)
+priv struct EstSample {
+    nx: f64
+    ny: f64
+    nz: f64
+    luminance: f64
+    component: u64
+    group: u64
+    block: u64
+}
+
+@derive(Copy)
+priv struct FitResult {
+    angle: f64
+    fit: f64
+    opposite_margin: f64
+}
+
+priv struct SampleGroup {
+    indices: Vec<u64>
+    residuals: Vec<f64>
+    weight: f64
+}
+
+priv fn fit_direction(samples: [EstSample], active: [u64]) -> Option<FitResult> {
+    if active.len() < MIN_FIT_PIXELS {
+        return .None
+    }
+    let group_idx: Map<u64, u64> = Map.new()
+    let raw_groups: Vec<Vec<u64>> = []
+    for k in 0u64..active.len() {
+        let si = active[k]
+        let g = samples[si].group
+        if group_idx.get_view(g) is .Some(slot) {
+            let slot_id = slot
+            raw_groups[slot_id].push(si)
+        } else {
+            let slot_id = raw_groups.len()
+            group_idx.insert(g, slot_id)
+            let v: Vec<u64> = []
+            v.push(si)
+            raw_groups.push(move v)
+        }
+    }
+
+    let groups: Vec<SampleGroup> = []
+    let observed_variance = 0.0
+    for gi in 0u64..raw_groups.len() {
+        let cnt = raw_groups[gi].len()
+        let sum = 0.0
+        for j in 0u64..cnt {
+            sum += samples[raw_groups[gi][j]].luminance
+        }
+        let mean = sum / cnt.to_f64()
+        let residuals = Vec.with_capacity<f64>(cnt)
+        let res_sq = 0.0
+        for j in 0u64..cnt {
+            let r = samples[raw_groups[gi][j]].luminance - mean
+            residuals.push(r)
+            res_sq += r * r
+        }
+        let weight = 1.0 / std.f64.sqrt(cnt.to_f64())
+        observed_variance += weight * res_sq
+        let indices = raw_groups[gi].clone()
+        groups.push(SampleGroup { indices: move indices, residuals: move residuals, weight })
+    }
+
+    if observed_variance <= FIT_EPSILON {
+        return .None
+    }
+
+    let elevs: [f64; 3] = [25.0, 45.0, 65.0]
+    let scores = Vec.filled<f64>(ANGLE_COUNT, -1.0)
+    let winner: u64 = 0
+
+    for slot in 0u64..ANGLE_COUNT {
+        let angle = (slot * ANGLE_STEP).to_f64() * RAD_PER_DEG
+        let ca = std.f64.cos(angle)
+        let sa = std.f64.sin(angle)
+        for ei in 0u64..3 {
+            let elev = elevs[ei] * RAD_PER_DEG
+            let ce = std.f64.cos(elev)
+            let lx = ca * ce
+            let ly = sa * ce
+            let lz = std.f64.sin(elev)
+
+            let pred_var = 0.0
+            let cov = 0.0
+            for gi in 0u64..groups.len() {
+                let glen = groups[gi].indices.len()
+                let s = 0.0
+                let sq = 0.0
+                let cr = 0.0
+                for j in 0u64..glen {
+                    let smp = samples[groups[gi].indices[j]]
+                    let dot = smp.nx * lx + smp.ny * ly + smp.nz * lz
+                    let pred = if dot > 0.0 { dot } else { 0.0 }
+                    s += pred
+                    sq += pred * pred
+                    cr += pred * groups[gi].residuals[j]
+                }
+                pred_var += groups[gi].weight * (sq - (s * s) / glen.to_f64())
+                cov += groups[gi].weight * cr
+            }
+            if pred_var > FIT_EPSILON {
+                let sc = cov / std.f64.sqrt(pred_var * observed_variance)
+                if sc > scores[slot] {
+                    scores[slot] = sc
+                }
+            }
+        }
+        if scores[slot] > scores[winner] {
+            winner = slot
+        }
+    }
+
+    let opp = (winner + ANGLE_COUNT / 2) % ANGLE_COUNT
+    .Some(FitResult {
+        angle: (winner * ANGLE_STEP).to_f64()
+        fit: scores[winner]
+        opposite_margin: scores[winner] - scores[opp]
+    })
+}
+
+priv fn angular_distance(a: f64, b: f64) -> f64 {
+    let diff = std.f64.rem_euclid(a - b + 540.0, 360.0) - 180.0
+    std.f64.abs(diff)
+}
+
+/// Estimate an image-plane painted-light azimuth from contour shading.
+/// Returns `.None` when shading is too flat, noisy, or spatially inconsistent.
+pub fn estimate_painted_light(source: PixelBuffer) -> Option<PaintedLightEstimate> {
+    let w = source.width.to_u64()
+    let h = source.height.to_u64()
+    let count = w * h
+    if count == 0 || count > MAX_ESTIMATE_PIXELS || source.data.len() != count * 4 {
+        return .None
+    }
+    let data = source.data.view_of()
+
+    let mask = Vec.filled<u8>(count, 0)
+    let area: u64 = 0
+    let left = w
+    let top = h
+    for i in 0u64..count {
+        if data[i * 4 + 3] < SOLID_ALPHA {
+            continue
+        }
+        mask[i] = 1
+        area += 1
+        let x = i % w
+        let y = i / w
+        if x < left { left = x }
+        if y < top { top = y }
+    }
+    if area < MIN_FIT_PIXELS {
+        return .None
+    }
+
+    let dist = Vec.filled<f64>(count, 0.0)
+    let labels = Vec.filled<i32>(count, -1)
+    let comp_sizes: Vec<u64> = []
+    let queue = Vec.filled<u64>(count, 0)
+
+    for i in 0u64..count {
+        if mask[i] == 0 {
+            continue
+        }
+        let x = i % w
+        let y = i / w
+        let border = x == 0
+            || x + 1 == w
+            || y == 0
+            || y + 1 == h
+            || mask[i - 1] == 0
+            || mask[i + 1] == 0
+            || mask[i - w] == 0
+            || mask[i + w] == 0
+        dist[i] = if border { 1.0 } else { DISTANCE_CAP }
+
+        if labels[i] >= 0 {
+            continue
+        }
+        let lbl = comp_sizes.len().to_i32()
+        queue[0] = i
+        labels[i] = lbl
+        let qlen: u64 = 1
+        let head: u64 = 0
+        while head < qlen {
+            let p = queue[head]
+            head += 1
+            let px = p % w
+            let py = p / w
+            if px > 0 && mask[p - 1] != 0 && labels[p - 1] < 0 {
+                labels[p - 1] = lbl
+                queue[qlen] = p - 1
+                qlen += 1
+            }
+            if px + 1 < w && mask[p + 1] != 0 && labels[p + 1] < 0 {
+                labels[p + 1] = lbl
+                queue[qlen] = p + 1
+                qlen += 1
+            }
+            if py > 0 && mask[p - w] != 0 && labels[p - w] < 0 {
+                labels[p - w] = lbl
+                queue[qlen] = p - w
+                qlen += 1
+            }
+            if py + 1 < h && mask[p + w] != 0 && labels[p + w] < 0 {
+                labels[p + w] = lbl
+                queue[qlen] = p + w
+                qlen += 1
+            }
+        }
+        comp_sizes.push(qlen)
+    }
+
+    // Forward chamfer pass: (-1,0,+1), (0,-1,+1), (-1,-1,+sqrt2), (+1,-1,+sqrt2)
+    for i in 0u64..count {
+        if mask[i] == 0 || dist[i] == 1.0 {
+            continue
+        }
+        let x = i % w
+        let y = i / w
+        let d = dist[i]
+        if x > 0 && mask[i - 1] != 0 {
+            let cand = dist[i - 1] + 1.0
+            if cand < d { d = cand }
+        }
+        if y > 0 {
+            if mask[i - w] != 0 {
+                let cand = dist[i - w] + 1.0
+                if cand < d { d = cand }
+            }
+            if x > 0 && mask[i - w - 1] != 0 {
+                let cand = dist[i - w - 1] + SQRT2
+                if cand < d { d = cand }
+            }
+            if x + 1 < w && mask[i - w + 1] != 0 {
+                let cand = dist[i - w + 1] + SQRT2
+                if cand < d { d = cand }
+            }
+        }
+        dist[i] = d
+    }
+
+    // Backward chamfer pass: (+1,0,+1), (0,+1,+1), (+1,+1,+sqrt2), (-1,+1,+sqrt2)
+    for step in 0u64..count {
+        let i = count - 1 - step
+        if mask[i] == 0 || dist[i] == 1.0 {
+            continue
+        }
+        let x = i % w
+        let y = i / w
+        let d = dist[i]
+        if x + 1 < w && mask[i + 1] != 0 {
+            let cand = dist[i + 1] + 1.0
+            if cand < d { d = cand }
+        }
+        if y + 1 < h {
+            if mask[i + w] != 0 {
+                let cand = dist[i + w] + 1.0
+                if cand < d { d = cand }
+            }
+            if x + 1 < w && mask[i + w + 1] != 0 {
+                let cand = dist[i + w + 1] + SQRT2
+                if cand < d { d = cand }
+            }
+            if x > 0 && mask[i + w - 1] != 0 {
+                let cand = dist[i + w - 1] + SQRT2
+                if cand < d { d = cand }
+            }
+        }
+        dist[i] = d
+    }
+
+    // 4-neighbor smoothed contour distance
+    let smooth = Vec.filled<f64>(count, 0.0)
+    for i in 0u64..count {
+        if mask[i] == 0 {
+            continue
+        }
+        let x = i % w
+        let y = i / w
+        let sum = dist[i] * SMOOTH_CENTER_WEIGHT
+        let weight = SMOOTH_CENTER_WEIGHT
+        if x > 0 && mask[i - 1] != 0 {
+            sum += dist[i - 1]
+            weight += 1.0
+        }
+        if x + 1 < w && mask[i + 1] != 0 {
+            sum += dist[i + 1]
+            weight += 1.0
+        }
+        if y > 0 && mask[i - w] != 0 {
+            sum += dist[i - w]
+            weight += 1.0
+        }
+        if y + 1 < h && mask[i + w] != 0 {
+            sum += dist[i + w]
+            weight += 1.0
+        }
+        smooth[i] = sum / weight
+    }
+
+    let raw_tile = std.f64.floor(std.f64.sqrt(area.to_f64()) / TILES_PER_SPRITE).to_u64()
+    let tile_size = if raw_tile < MIN_TILE_SIZE { MIN_TILE_SIZE } else { raw_tile }
+
+    let samples: Vec<EstSample> = []
+    for i in 0u64..count {
+        if mask[i] == 0 || dist[i] > CONTOUR_DEPTH {
+            continue
+        }
+        let comp = labels[i].to_u64()
+        if comp_sizes[comp] < MIN_COMPONENT_PIXELS {
+            continue
+        }
+        let x = i % w
+        let y = i / w
+        let s_left = if x > 0 { smooth[i - 1] } else { 0.0 }
+        let s_right = if x + 1 < w { smooth[i + 1] } else { 0.0 }
+        let s_down = if y + 1 < h { smooth[i + w] } else { 0.0 }
+        let s_up = if y > 0 { smooth[i - w] } else { 0.0 }
+
+        let nx = (s_left - s_right) * 0.5
+        let ny = (s_down - s_up) * 0.5
+        let len = std.f64.sqrt(nx * nx + ny * ny + 1.0)
+        if std.f64.hypot(nx, ny) / len < MIN_SLOPE {
+            continue
+        }
+        let at = i * 4
+        let r = data[at]
+        let g = data[at + 1]
+        let b = data[at + 2]
+        let max_ch = if r >= g && r >= b { r } else if g >= b { g } else { b }
+        if max_ch < MIN_VISIBLE_CHANNEL {
+            continue
+        }
+        let ch_sum = (r.to_u64() + g.to_u64() + b.to_u64()).to_f64()
+        let red_b = js_round((r.to_f64() / ch_sum) * CHROMA_STEPS).to_u64()
+        let green_b = js_round((g.to_f64() / ch_sum) * CHROMA_STEPS).to_u64()
+        let group = (comp * CHROMA_BUCKETS + red_b) * CHROMA_BUCKETS + green_b
+        let block = (((y - top) / tile_size) * BLOCK_ROW_STEP + ((x - left) / tile_size)) % HOLDOUT_COUNT
+        samples.push(EstSample {
+            nx: nx / len
+            ny: ny / len
+            nz: 1.0 / len
+            luminance: pixel_luminance(data, at)
+            component: comp
+            group
+            block
+        })
+    }
+
+    let bounded: Vec<EstSample> = if samples.len() <= MAX_SAMPLES {
+        move samples
+    } else {
+        let out = Vec.with_capacity<EstSample>(MAX_SAMPLES)
+        let slen = samples.len()
+        for i in 0u64..MAX_SAMPLES {
+            let idx = (i * slen) / MAX_SAMPLES
+            out.push(samples[idx])
+        }
+        out
+    }
+
+    let by_group_idx: Map<u64, u64> = Map.new()
+    let grouped: Vec<Vec<u64>> = []
+    for i in 0u64..bounded.len() {
+        let g = bounded[i].group
+        if by_group_idx.get_view(g) is .Some(slot) {
+            let slot_id = slot
+            grouped[slot_id].push(i)
+        } else {
+            let slot_id = grouped.len()
+            by_group_idx.insert(g, slot_id)
+            let v: Vec<u64> = []
+            v.push(i)
+            grouped.push(move v)
+        }
+    }
+
+    let supported: Vec<u64> = []
+    let contrast = 0.0
+    for gi in 0u64..grouped.len() {
+        let glen = grouped[gi].len()
+        if glen < MIN_GROUP_PIXELS {
+            continue
+        }
+        let tones = Vec.filled<u32>(TONE_STEPS + 1, 0)
+        let sum = 0.0
+        for j in 0u64..glen {
+            let lum_v = bounded[grouped[gi][j]].luminance
+            sum += lum_v
+            let tb = js_round(lum_v * TONE_STEPS.to_f64()).to_u64()
+            let tbc = if tb > TONE_STEPS { TONE_STEPS } else { tb }
+            tones[tbc] += 1
+        }
+        let active_tones: u64 = 0
+        for ti in 0u64..(TONE_STEPS + 1) {
+            if tones[ti] >= MIN_TONE_PIXELS {
+                active_tones += 1
+            }
+        }
+        if active_tones < MIN_TONES {
+            continue
+        }
+        let mean = sum / glen.to_f64()
+        for j in 0u64..glen {
+            let si = grouped[gi][j]
+            let diff = bounded[si].luminance - mean
+            contrast += diff * diff
+            supported.push(si)
+        }
+    }
+
+    if supported.len() < MIN_FIT_PIXELS
+        || contrast < supported.len().to_f64() * MIN_CONTRAST * MIN_CONTRAST
+    {
+        return .None
+    }
+
+    let .Some(candidate) = fit_direction(bounded.view_of(), supported.view_of()) else {
+        return .None
+    }
+    if candidate.fit < MIN_FIT || candidate.opposite_margin < MIN_OPPOSITE_MARGIN {
+        return .None
+    }
+
+    // 4-block spatial holdout validation
+    for blk in 0u64..HOLDOUT_COUNT {
+        let sub: Vec<u64> = []
+        for k in 0u64..supported.len() {
+            let si = supported[k]
+            if bounded[si].block != blk {
+                sub.push(si)
+            }
+        }
+        let .Some(sub_fit) = fit_direction(bounded.view_of(), sub.view_of()) else {
+            return .None
+        }
+        if angular_distance(sub_fit.angle, candidate.angle) > MAX_HOLDOUT_DRIFT {
+            return .None
+        }
+    }
+
+    // Per-component consistency check
+    let by_comp_idx: Map<u64, u64> = Map.new()
+    let comp_groups: Vec<Vec<u64>> = []
+    for k in 0u64..supported.len() {
+        let si = supported[k]
+        let c = bounded[si].component
+        if by_comp_idx.get_view(c) is .Some(slot) {
+            let slot_id = slot
+            comp_groups[slot_id].push(si)
+        } else {
+            let slot_id = comp_groups.len()
+            by_comp_idx.insert(c, slot_id)
+            let v: Vec<u64> = []
+            v.push(si)
+            comp_groups.push(move v)
+        }
+    }
+    for ci in 0u64..comp_groups.len() {
+        if fit_direction(bounded.view_of(), comp_groups[ci].view_of()) is .Some(cf) {
+            if cf.fit >= MIN_COMPONENT_FIT
+                && angular_distance(cf.angle, candidate.angle) > MAX_COMPONENT_DRIFT
+            {
+                return .None
+            }
+        }
+    }
+
+    .Some(PaintedLightEstimate { angle: candidate.angle, fit: candidate.fit })
+}
+
+/// Signed luminance relative to the surrounding foreground window, independent of light angle.
+pub fn painted_light_signal(
+    width: u64,
+    height: u64,
+    fg: [u8],
+    foreground_area: u64,
+    lum: [f64],
+) -> Vec<f64> {
+    let n = width * height
+    let signal = Vec.filled<f64>(n, 0.0)
+    if foreground_area == 0 || n == 0 {
+        return signal
+    }
+
+    let raw_r = js_round(std.f64.sqrt(foreground_area.to_f64()) / SIGNAL_RADIUS_SCALE).to_i64()
+    let radius = if raw_r < SIGNAL_MIN_RADIUS {
+        SIGNAL_MIN_RADIUS
+    } else if raw_r > SIGNAL_MAX_RADIUS {
+        SIGNAL_MAX_RADIUS
+    } else {
+        raw_r
+    }
+
+    let row_sums = Vec.filled<f64>(n, 0.0)
+    let row_counts = Vec.filled<u32>(n, 0)
+    let wi = width.to_i64()
+    let hi = height.to_i64()
+
+    for y in 0u64..height {
+        let start = y * width
+        let sum = 0.0
+        let cnt: u32 = 0
+        let x: i64 = -radius
+        while x < wi {
+            let next = x + radius
+            if next >= 0 && next < wi {
+                let idx = start + next.to_u64()
+                if fg[idx] != 0 {
+                    sum += lum[idx]
+                    cnt += 1
+                }
+            }
+            let prev = x - radius - 1
+            if prev >= 0 && prev < wi {
+                let idx = start + prev.to_u64()
+                if fg[idx] != 0 {
+                    sum -= lum[idx]
+                    cnt -= 1
+                }
+            }
+            if x >= 0 {
+                let idx = start + x.to_u64()
+                row_sums[idx] = sum
+                row_counts[idx] = cnt
+            }
+            x += 1
+        }
+    }
+
+    for x in 0u64..width {
+        let sum = 0.0
+        let cnt: u32 = 0
+        let y: i64 = -radius
+        while y < hi {
+            let next = y + radius
+            if next >= 0 && next < hi {
+                let idx = next.to_u64() * width + x
+                sum += row_sums[idx]
+                cnt += row_counts[idx]
+            }
+            let prev = y - radius - 1
+            if prev >= 0 && prev < hi {
+                let idx = prev.to_u64() * width + x
+                sum -= row_sums[idx]
+                cnt -= row_counts[idx]
+            }
+            if y >= 0 {
+                let pixel = y.to_u64() * width + x
+                if fg[pixel] != 0 && cnt > 0 {
+                    signal[pixel] = lum[pixel] - sum / cnt.to_f64()
+                }
+            }
+            y += 1
+        }
+    }
+
+    signal
+}

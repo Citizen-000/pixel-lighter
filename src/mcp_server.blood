@@ -1,0 +1,770 @@
+/// Standalone MCP stdio server for Pixel Lighter (`lighter mcp`), built on Blood 0.0.30's
+/// first-party `mcp` and `mcp.stdio` packages.
+///
+/// Any MCP-capable coding agent can invoke normal-map generation, light-mask generation,
+/// painted-light estimation/delighting, live relighting, Moonfell surface hints, and one-shot packs.
+namespace lighter.mcp_server
+
+@derive(std.Json, std.JsonSchema)
+pub struct EstimateArgs {
+    /// Path to an input pixel-art sprite (PNG/WebP/BMP/JPEG).
+    pub input_path: str
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct NormalArgs {
+    pub input_path: str
+    pub output_path: str
+    /// Preset: "object" (default), "character", "architecture", or "terrain".
+    pub preset: str = "object"
+    /// Height-field gain (0..200). Omit for preset default.
+    pub shape_strength: Option<f64> = .None
+    /// Final normal tilt strength (0..300, default 100).
+    pub normal_strength: f64 = 100.0
+    /// Height-field smoothing passes (0..6). Omit for preset default.
+    pub smoothing: Option<u32> = .None
+    /// Facet quantization density (0..100). Omit for preset default.
+    pub facets: Option<f64> = .None
+    /// Propagate adjacent normals into thin dark outlines (default true).
+    pub merge_outlines: bool = true
+    /// Use exact RGB clustering instead of perceptual CIELAB delta-E growth (default false).
+    pub exact_rgb: bool = false
+    /// Flip green channel to DirectX -Y convention (default false = OpenGL +Y for Godot).
+    pub invert_y: bool = false
+    /// Manual painted-light azimuth in degrees (0=right, 90=up). Omit for auto-estimation.
+    pub light_angle: Option<f64> = .None
+    /// Painted-light influence weight (0..100, default 60). Set 0 to disable.
+    pub light_influence: f64 = 60.0
+    /// Optional 6-digit hex color (e.g. "ff00ff") to key out as background.
+    pub bg_hex: str = ""
+    /// Optional path to a Moonfell-style hints.json file.
+    pub hints_path: str = ""
+    /// Optional inline HintSet JSON string (applied after hints_path if both provided).
+    pub hints_json: str = ""
+    /// When true, includes the generated normal map PNG inline in the MCP response.
+    pub include_image: bool = false
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct MaskArgs {
+    pub input_path: str
+    pub output_path: str
+    pub strength: f64 = 100.0
+    pub floor: f64 = 20.0
+    pub ceiling: f64 = 255.0
+    pub cavity: f64 = 35.0
+    pub bg_hex: str = ""
+    pub hints_path: str = ""
+    pub hints_json: str = ""
+    pub include_image: bool = false
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct DelightArgs {
+    pub input_path: str
+    pub output_path: str
+    /// Optional existing normal map PNG; if omitted, generates one using `preset`.
+    pub normal_path: str = ""
+    pub preset: str = "object"
+    /// Manual painted-light azimuth in degrees. Omit to auto-estimate.
+    pub angle: Option<f64> = .None
+    /// Delighting influence (0..100, default 100).
+    pub influence: f64 = 100.0
+    pub invert_y: bool = false
+    pub include_image: bool = false
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct RelightArgs {
+    pub input_path: str
+    pub output_path: str
+    /// Optional normal map PNG; if omitted, generates one using `preset`.
+    pub normal_path: str = ""
+    /// Optional light-mask PNG.
+    pub mask_path: str = ""
+    pub preset: str = "object"
+    /// Point light X in source pixels (default: 28% width).
+    pub lx: Option<f64> = .None
+    /// Point light Y in source pixels (default: 22% height).
+    pub ly: Option<f64> = .None
+    /// Point light Z height in pixels (default: 25).
+    pub lz: f64 = 25.0
+    pub brightness: f64 = 250.0
+    pub ambient: f64 = 15.0
+    /// Falloff radius in source pixels. Omit for adaptive sprite diagonal (min 32 px).
+    pub falloff: Option<f64> = .None
+    /// Light RGB hex color (e.g. "ffffff", "ffb86c" warm torch, "4ff2dc" cool cyan).
+    pub color_hex: str = "ffffff"
+    pub mask_strength: f64 = 100.0
+    /// Auto-estimate and divide out painted light before relighting (default false).
+    pub delight_auto: bool = false
+    /// Manual delight azimuth in degrees (overrides delight_auto when set).
+    pub delight_angle: Option<f64> = .None
+    pub delight_influence: f64 = 100.0
+    pub invert_y: bool = false
+    /// When true (default), includes the lit PNG inline so vision agents can inspect it directly.
+    pub include_image: bool = true
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct PackArgs {
+    pub input_path: str
+    pub out_dir: str
+    /// Output filename prefix (defaults to input filename stem).
+    pub stem: str = ""
+    pub preset: str = "object"
+    pub shape_strength: Option<f64> = .None
+    pub normal_strength: f64 = 100.0
+    pub smoothing: Option<u32> = .None
+    pub facets: Option<f64> = .None
+    pub merge_outlines: bool = true
+    pub exact_rgb: bool = false
+    pub invert_y: bool = false
+    pub light_angle: Option<f64> = .None
+    pub light_influence: f64 = 60.0
+    pub mask_floor: f64 = 20.0
+    pub mask_ceiling: f64 = 255.0
+    pub mask_cavity: f64 = 35.0
+    pub lx: Option<f64> = .None
+    pub ly: Option<f64> = .None
+    pub lz: f64 = 25.0
+    pub brightness: f64 = 250.0
+    pub ambient: f64 = 15.0
+    pub falloff: Option<f64> = .None
+    pub color_hex: str = "ffb86c"
+    pub bg_hex: str = ""
+    pub hints_path: str = ""
+    pub hints_json: str = ""
+    /// Which generated map to return inline as an MCP image: "lit" (default), "normal", "mask", "delit", or "none".
+    pub preview_image: str = "lit"
+}
+
+@derive(std.Json)
+priv struct EstimateOut {
+    pub input_path: str
+    pub width: u32
+    pub height: u32
+    pub detected: bool
+    pub angle: f64
+    pub fit: f64
+}
+
+@derive(std.Json)
+priv struct MapOut {
+    pub input_path: str
+    pub output_path: str
+    pub width: u32
+    pub height: u32
+    pub invert_y: bool
+    pub detected_light: bool
+    pub painted_light_angle: f64
+    pub painted_light_fit: f64
+}
+
+@derive(std.Json)
+priv struct PackOut {
+    pub input_path: str
+    pub width: u32
+    pub height: u32
+    pub preset: lighter.Preset
+    pub invert_y: bool
+    pub detected_light: bool
+    pub painted_light_angle: f64
+    pub painted_light_fit: f64
+    pub normal_path: str
+    pub mask_path: str
+    pub delit_path: str
+    pub preview_path: str
+    pub meta_path: str
+}
+
+priv fn make_tool_result(json_text: str, inline_png: Option<Vec<u8>>) -> mcp.Tool.Result {
+    let items: Vec<mcp.Content> = []
+    items.push(.Text { text: json_text.clone() })
+    if inline_png is .Some(png) {
+        let b64 = std.enc.base64_str(png.view_of(), .Standard)
+        items.push(.Image { data_base64: b64, mime_type: "image/png" })
+    }
+    mcp.Tool.Result { content: move items, status: .Ok }
+}
+
+priv fn build_normal_options(
+    preset_str: str,
+    shape_strength: Option<f64>,
+    normal_strength: f64,
+    smoothing: Option<u32>,
+    facets: Option<f64>,
+    merge_outlines: bool,
+    exact_rgb: bool,
+    invert_y: bool,
+    light_angle: Option<f64>,
+    light_influence: f64,
+    bg_hex: str,
+) -> lighter.NormalOptions fails { lighter.LighterError } {
+    let preset = lighter.io.parse_preset(preset_str)?
+    let base = lighter.default_normal_options(preset)
+    let hide_bg = !bg_hex.is_empty()
+    let bg_r: u8 = 0
+    let bg_g: u8 = 0
+    let bg_b: u8 = 0
+    if hide_bg {
+        let (r, g, b) = lighter.io.parse_hex_rgb(bg_hex)?
+        bg_r = r
+        bg_g = g
+        bg_b = b
+    }
+    let use_manual = light_angle.is_some()
+    let angle = match light_angle {
+        .Some(a) => a
+        .None => 135.0
+    }
+    lighter.NormalOptions {
+        preset
+        shape_strength: match shape_strength { .Some(v) => v, .None => base.shape_strength }
+        normal_strength
+        smoothing: match smoothing { .Some(v) => v, .None => base.smoothing }
+        facets: match facets { .Some(v) => v, .None => base.facets }
+        merge_outlines
+        invert_y
+        region_mode: if exact_rgb { .ExactRgb } else { .Perceptual }
+        use_manual_light_angle: use_manual
+        painted_light_angle: angle
+        painted_light_influence: light_influence
+        hide_bg
+        bg_r
+        bg_g
+        bg_b
+    }
+}
+
+priv fn apply_optional_hints_normal(
+    mut buf: lighter.PixelBuffer,
+    hints_path: str,
+    hints_json: str,
+    normal_strength: f64,
+    invert_y: bool,
+) needs { std.sys.Fs } fails { lighter.LighterError } {
+    if !hints_path.is_empty() {
+        let h = lighter.io.load_hints(hints_path)?
+        lighter.apply_normal_hints(mut buf, h.normal_groups.view_of(), normal_strength, invert_y)?
+    }
+    if !hints_json.is_empty() {
+        let h = lighter.io.decode_hints(hints_json)?
+        lighter.apply_normal_hints(mut buf, h.normal_groups.view_of(), normal_strength, invert_y)?
+    }
+}
+
+priv fn apply_optional_hints_mask(
+    mut buf: lighter.PixelBuffer,
+    hints_path: str,
+    hints_json: str,
+) needs { std.sys.Fs } fails { lighter.LighterError } {
+    if !hints_path.is_empty() {
+        let h = lighter.io.load_hints(hints_path)?
+        lighter.apply_mask_hints(mut buf, h.mask_groups.view_of())?
+    }
+    if !hints_json.is_empty() {
+        let h = lighter.io.decode_hints(hints_json)?
+        lighter.apply_mask_hints(mut buf, h.mask_groups.view_of())?
+    }
+}
+
+priv fn exec_estimate(args: EstimateArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails { lighter.LighterError } {
+    let albedo = lighter.io.load_image(args.input_path)?
+    let out = match lighter.estimate_painted_light(albedo) {
+        .Some(est) => EstimateOut {
+            input_path: args.input_path.clone()
+            width: albedo.width
+            height: albedo.height
+            detected: true
+            angle: est.angle
+            fit: est.fit
+        }
+        .None => EstimateOut {
+            input_path: args.input_path.clone()
+            width: albedo.width
+            height: albedo.height
+            detected: false
+            angle: 0.0
+            fit: 0.0
+        }
+    }
+    make_tool_result(std.json.encode(out), .None)
+}
+
+priv fn exec_normal(args: NormalArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails { lighter.LighterError } {
+    let albedo = lighter.io.load_image(args.input_path)?
+    let opts = build_normal_options(
+        args.preset,
+        args.shape_strength,
+        args.normal_strength,
+        args.smoothing,
+        args.facets,
+        args.merge_outlines,
+        args.exact_rgb,
+        args.invert_y,
+        args.light_angle,
+        args.light_influence,
+        args.bg_hex,
+    )?
+    let geom = lighter.generate_normal_geometry(albedo, opts)?
+    let norm = geom.normal_map
+    apply_optional_hints_normal(mut norm, args.hints_path, args.hints_json, opts.normal_strength, opts.invert_y)?
+    let png = lighter.io.save_png(args.output_path, norm)?
+    let detected = geom.painted_light.is_some()
+    let angle = match geom.painted_light { .Some(e) => e.angle, .None => 0.0 }
+    let fit = match geom.painted_light { .Some(e) => e.fit, .None => 0.0 }
+    let report = MapOut {
+        input_path: args.input_path.clone()
+        output_path: args.output_path.clone()
+        width: albedo.width
+        height: albedo.height
+        invert_y: opts.invert_y
+        detected_light: detected
+        painted_light_angle: angle
+        painted_light_fit: fit
+    }
+    let img_opt: Option<Vec<u8>> = if args.include_image { .Some(move png) } else { .None }
+    make_tool_result(std.json.encode(report), img_opt)
+}
+
+priv fn exec_mask(args: MaskArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails { lighter.LighterError } {
+    let albedo = lighter.io.load_image(args.input_path)?
+    let hide_bg = !args.bg_hex.is_empty()
+    let bg_r: u8 = 0
+    let bg_g: u8 = 0
+    let bg_b: u8 = 0
+    if hide_bg {
+        let (r, g, b) = lighter.io.parse_hex_rgb(args.bg_hex)?
+        bg_r = r
+        bg_g = g
+        bg_b = b
+    }
+    let opts = lighter.MaskOptions {
+        strength: args.strength
+        floor: args.floor
+        ceiling: args.ceiling
+        cavity: args.cavity
+        region_mode: .ExactRgb
+        hide_bg
+        bg_r
+        bg_g
+        bg_b
+    }
+    let mask = lighter.generate_light_mask(albedo, opts)?
+    apply_optional_hints_mask(mut mask, args.hints_path, args.hints_json)?
+    let png = lighter.io.save_png(args.output_path, mask)?
+    let report = MapOut {
+        input_path: args.input_path.clone()
+        output_path: args.output_path.clone()
+        width: albedo.width
+        height: albedo.height
+        invert_y: false
+        detected_light: false
+        painted_light_angle: 0.0
+        painted_light_fit: 0.0
+    }
+    let img_opt: Option<Vec<u8>> = if args.include_image { .Some(move png) } else { .None }
+    make_tool_result(std.json.encode(report), img_opt)
+}
+
+priv fn exec_delight(args: DelightArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails { lighter.LighterError } {
+    let albedo = lighter.io.load_image(args.input_path)?
+    let preset = lighter.io.parse_preset(args.preset)?
+    let normals = if !args.normal_path.is_empty() {
+        lighter.io.load_image(args.normal_path)?
+    } else {
+        let base = lighter.default_normal_options(preset)
+        let n_opts = lighter.NormalOptions {
+            preset: base.preset
+            shape_strength: base.shape_strength
+            smoothing: base.smoothing
+            facets: base.facets
+            invert_y: args.invert_y
+        }
+        lighter.generate_normal_map(albedo, n_opts)?
+    }
+    let est_opt = lighter.estimate_painted_light(albedo)
+    let detected = est_opt.is_some()
+    let est_angle = match est_opt { .Some(e) => e.angle, .None => 0.0 }
+    let est_fit = match est_opt { .Some(e) => e.fit, .None => 0.0 }
+    let use_angle = match args.angle {
+        .Some(a) => a
+        .None => if detected { est_angle } else { 135.0 }
+    }
+    let use_inf = match args.angle {
+        .Some(_) => args.influence
+        .None => if detected { args.influence } else { 0.0 }
+    }
+    let prep = lighter.prepare_lighting(albedo, .Some(normals), .None)?
+    let delit = lighter.remove_painted_light(
+        prep,
+        lighter.Delight { angle: use_angle, influence: use_inf },
+        args.invert_y,
+    )
+    let png = lighter.io.save_png(args.output_path, delit)?
+    let report = MapOut {
+        input_path: args.input_path.clone()
+        output_path: args.output_path.clone()
+        width: albedo.width
+        height: albedo.height
+        invert_y: args.invert_y
+        detected_light: detected
+        painted_light_angle: est_angle
+        painted_light_fit: est_fit
+    }
+    let img_opt: Option<Vec<u8>> = if args.include_image { .Some(move png) } else { .None }
+    make_tool_result(std.json.encode(report), img_opt)
+}
+
+priv fn exec_relight(args: RelightArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails { lighter.LighterError } {
+    let albedo = lighter.io.load_image(args.input_path)?
+    let preset = lighter.io.parse_preset(args.preset)?
+    let normals = if !args.normal_path.is_empty() {
+        lighter.io.load_image(args.normal_path)?
+    } else {
+        let base = lighter.default_normal_options(preset)
+        let n_opts = lighter.NormalOptions {
+            preset: base.preset
+            shape_strength: base.shape_strength
+            smoothing: base.smoothing
+            facets: base.facets
+            invert_y: args.invert_y
+        }
+        lighter.generate_normal_map(albedo, n_opts)?
+    }
+    let mask_opt: Option<lighter.PixelBuffer> = if !args.mask_path.is_empty() {
+        .Some(lighter.io.load_image(args.mask_path)?)
+    } else {
+        .None
+    }
+    let (cr, cg, cb) = lighter.io.parse_hex_rgb(args.color_hex)?
+    let est_opt = lighter.estimate_painted_light(albedo)
+    let detected = est_opt.is_some()
+    let est_angle = match est_opt { .Some(e) => e.angle, .None => 0.0 }
+    let est_fit = match est_opt { .Some(e) => e.fit, .None => 0.0 }
+
+    let has_delight = match args.delight_angle {
+        .Some(_) => true
+        .None => args.delight_auto && detected
+    }
+    let d_angle = match args.delight_angle {
+        .Some(a) => a
+        .None => est_angle
+    }
+    let falloff_r = match args.falloff {
+        .Some(r) => r
+        .None => {
+            let diag = std.f64.hypot(albedo.width.to_f64(), albedo.height.to_f64())
+            if diag * 0.6 > 32.0 { diag * 0.6 } else { 32.0 }
+        }
+    }
+    let l_opts = lighter.LightOptions {
+        x: match args.lx { .Some(v) => v, .None => albedo.width.to_f64() * 0.28 }
+        y: match args.ly { .Some(v) => v, .None => albedo.height.to_f64() * 0.22 }
+        height: args.lz
+        brightness: args.brightness
+        ambient: args.ambient
+        mask_strength: args.mask_strength
+        falloff_radius: falloff_r
+        color_r: cr
+        color_g: cg
+        color_b: cb
+        invert_y: args.invert_y
+        has_delight
+        delight_angle: d_angle
+        delight_influence: if has_delight { args.delight_influence } else { 0.0 }
+    }
+    let lit = lighter.render_lighting(albedo, .Some(normals), l_opts, mask_opt)?
+    let png = lighter.io.save_png(args.output_path, lit)?
+    let report = MapOut {
+        input_path: args.input_path.clone()
+        output_path: args.output_path.clone()
+        width: albedo.width
+        height: albedo.height
+        invert_y: args.invert_y
+        detected_light: detected
+        painted_light_angle: est_angle
+        painted_light_fit: est_fit
+    }
+    let img_opt: Option<Vec<u8>> = if args.include_image { .Some(move png) } else { .None }
+    make_tool_result(std.json.encode(report), img_opt)
+}
+
+priv fn exec_pack(args: PackArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails { lighter.LighterError } {
+    let albedo = lighter.io.load_image(args.input_path)?
+    let dir = if !args.out_dir.is_empty() { args.out_dir.clone() } else { "." }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail lighter.LighterError { msg: "cannot create directory '$dir'" }
+    }
+    let base_stem = if !args.stem.is_empty() { args.stem.clone() } else { lighter.io.file_stem(args.input_path) }
+    let normal_p = std.path.join(dir, "${base_stem}_normal.png")
+    let mask_p = std.path.join(dir, "${base_stem}_mask.png")
+    let delit_p = std.path.join(dir, "${base_stem}_delit.png")
+    let preview_p = std.path.join(dir, "${base_stem}_preview.png")
+    let meta_p = std.path.join(dir, "${base_stem}_meta.json")
+
+    let n_opts = build_normal_options(
+        args.preset,
+        args.shape_strength,
+        args.normal_strength,
+        args.smoothing,
+        args.facets,
+        args.merge_outlines,
+        args.exact_rgb,
+        args.invert_y,
+        args.light_angle,
+        args.light_influence,
+        args.bg_hex,
+    )?
+    let m_opts = lighter.MaskOptions {
+        strength: 100.0
+        floor: args.mask_floor
+        ceiling: args.mask_ceiling
+        cavity: args.mask_cavity
+        region_mode: .ExactRgb
+        hide_bg: n_opts.hide_bg
+        bg_r: n_opts.bg_r
+        bg_g: n_opts.bg_g
+        bg_b: n_opts.bg_b
+    }
+
+    let geom = lighter.generate_normal_geometry(albedo, n_opts)?
+    let out_n = geom.normal_map
+    let out_m = lighter.generate_light_mask(albedo, m_opts)?
+    apply_optional_hints_normal(mut out_n, args.hints_path, args.hints_json, n_opts.normal_strength, n_opts.invert_y)?
+    apply_optional_hints_mask(mut out_m, args.hints_path, args.hints_json)?
+
+    let detected = geom.painted_light.is_some()
+    let est_angle = match geom.painted_light { .Some(e) => e.angle, .None => 0.0 }
+    let est_fit = match geom.painted_light { .Some(e) => e.fit, .None => 0.0 }
+
+    let prep = lighter.prepare_lighting(
+        albedo,
+        .Some(lighter.PixelBuffer { width: out_n.width, height: out_n.height, data: out_n.data.clone() }),
+        .Some(lighter.PixelBuffer { width: out_m.width, height: out_m.height, data: out_m.data.clone() }),
+    )?
+    let out_d = lighter.remove_painted_light(
+        prep,
+        lighter.Delight { angle: est_angle, influence: if detected { 100.0 } else { 0.0 } },
+        n_opts.invert_y,
+    )
+    let (cr, cg, cb) = lighter.io.parse_hex_rgb(args.color_hex)?
+    let falloff_r = match args.falloff {
+        .Some(r) => r
+        .None => {
+            let diag = std.f64.hypot(albedo.width.to_f64(), albedo.height.to_f64())
+            if diag * 0.6 > 32.0 { diag * 0.6 } else { 32.0 }
+        }
+    }
+    let preview_opts = lighter.LightOptions {
+        x: match args.lx { .Some(v) => v, .None => albedo.width.to_f64() * 0.28 }
+        y: match args.ly { .Some(v) => v, .None => albedo.height.to_f64() * 0.22 }
+        height: args.lz
+        brightness: args.brightness
+        ambient: args.ambient
+        mask_strength: 100.0
+        falloff_radius: falloff_r
+        color_r: cr
+        color_g: cg
+        color_b: cb
+        invert_y: n_opts.invert_y
+        has_delight: detected
+        delight_angle: est_angle
+        delight_influence: if detected { 100.0 } else { 0.0 }
+    }
+    let out_prev = lighter.render_prepared_lighting(prep, preview_opts)
+
+    let png_n = lighter.io.save_png(normal_p, out_n)?
+    let png_m = lighter.io.save_png(mask_p, out_m)?
+    let png_d = lighter.io.save_png(delit_p, out_d)?
+    let png_p = lighter.io.save_png(preview_p, out_prev)?
+
+    let report = PackOut {
+        input_path: args.input_path.clone()
+        width: albedo.width
+        height: albedo.height
+        preset: n_opts.preset
+        invert_y: n_opts.invert_y
+        detected_light: detected
+        painted_light_angle: est_angle
+        painted_light_fit: est_fit
+        normal_path: normal_p
+        mask_path: mask_p
+        delit_path: delit_p
+        preview_path: preview_p
+        meta_path: meta_p.clone()
+    }
+    let raw_json = std.json.encode(report)
+    let pretty = std.json.format_pretty(raw_json) catch { std.json.Bad { .. } => raw_json }
+    std.sys.write_text(meta_p, pretty) catch {
+        std.sys.IoError { .. } => fail lighter.LighterError { msg: "cannot write metadata '$meta_p'" }
+    }
+
+    let want = std.text.ascii_lower_str(args.preview_image)
+    let inline_img: Option<Vec<u8>> = match want {
+        "lit" | "preview" => .Some(move png_p)
+        "normal" => .Some(move png_n)
+        "mask" => .Some(move png_m)
+        "delit" => .Some(move png_d)
+        _ => .None
+    }
+    make_tool_result(pretty, inline_img)
+}
+
+/// Build the MCP catalog advertising all 6 Pixel Lighter tools with generated JSON schemas.
+pub fn build_catalog() -> mcp.Catalog fails { lighter.LighterError } {
+    let tools: Vec<mcp.Tool> = []
+
+    let s_est = mcp.Schema.from_value(EstimateArgs.json_schema()) catch {
+        mcp.Error { message, .. } => fail lighter.LighterError { msg: message }
+    }
+    tools.push(mcp.Tool.new(
+        "lighter_estimate",
+        "Estimate baked painted-light direction (azimuth in degrees, 0=right, 90=up) and confidence fit on a 2D pixel sprite.",
+        move s_est,
+    ))
+
+    let s_norm = mcp.Schema.from_value(NormalArgs.json_schema()) catch {
+        mcp.Error { message, .. } => fail lighter.LighterError { msg: message }
+    }
+    tools.push(mcp.Tool.new(
+        "lighter_normal",
+        "Generate a faceted pixel-art normal map PNG (OpenGL +Y default for Godot, or invert_y for DirectX) with CIELAB clustering, painted-light estimation, straight-wall alignment, and optional Moonfell hints.",
+        move s_norm,
+    ))
+
+    let s_mask = mcp.Schema.from_value(MaskArgs.json_schema()) catch {
+        mcp.Error { message, .. } => fail lighter.LighterError { msg: message }
+    }
+    tools.push(mcp.Tool.new(
+        "lighter_mask",
+        "Generate a grayscale pixel-art light-reception mask PNG with enclosed cavity darkening and optional Moonfell hints.",
+        move s_mask,
+    ))
+
+    let s_del = mcp.Schema.from_value(DelightArgs.json_schema()) catch {
+        mcp.Error { message, .. } => fail lighter.LighterError { msg: message }
+    }
+    tools.push(mcp.Tool.new(
+        "lighter_delight",
+        "Divide out painted directional lighting from a 2D sprite into a flat-lit albedo PNG so dynamic lights do not double-light shaded art.",
+        move s_del,
+    ))
+
+    let s_rel = mcp.Schema.from_value(RelightArgs.json_schema()) catch {
+        mcp.Error { message, .. } => fail lighter.LighterError { msg: message }
+    }
+    tools.push(mcp.Tool.new(
+        "lighter_relight",
+        "Render a point-lit sprite PNG using linear Lambert lighting, normal map, optional light mask, and optional delighting. Returns inline PNG preview by default.",
+        move s_rel,
+    ))
+
+    let s_pack = mcp.Schema.from_value(PackArgs.json_schema()) catch {
+        mcp.Error { message, .. } => fail lighter.LighterError { msg: message }
+    }
+    tools.push(mcp.Tool.new(
+        "lighter_pack",
+        "One-shot sprite lighting pack: writes _normal.png, _mask.png, _delit.png, _preview.png, and _meta.json to out_dir, returning metadata plus an inline PNG preview.",
+        move s_pack,
+    ))
+
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools }) catch {
+        mcp.Error { message, .. } => fail lighter.LighterError { msg: message }
+    }
+}
+
+/// Create a configured Pixel Lighter MCP session (reusable in both stdio runner and unit tests).
+pub fn create_session() -> mcp.Session fails { lighter.LighterError } {
+    let catalog = build_catalog()?
+    let base_cfg = mcp.Session.Config.new("pixel-lighter", "0.1.0")
+    let cfg = mcp.Session.Config {
+        server: base_cfg.server
+        instructions: .Some(
+            "Generates faceted pixel-art normal maps, light masks, delit albedos, and dynamic point-light previews for 2D sprites (Godot OpenGL +Y default; invert_y for DirectX). Use lighter_pack for one-shot asset prep, lighter_relight to preview specific lamp colors/positions, or pass inline Moonfell hints_json to override specific pixel clusters.",
+        )
+    }
+    mcp.Session.new(move cfg, move catalog) catch {
+        mcp.Error { message, .. } => fail lighter.LighterError { msg: message }
+    }
+}
+
+/// Dispatch one MCP tool call into the Blood lighter engine.
+pub fn dispatch_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs } {
+    match call.name {
+        "lighter_estimate" => {
+            let args = call.decode<EstimateArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for lighter_estimate")
+            }
+            exec_estimate(args) catch {
+                lighter.LighterError { msg } => mcp.Tool.Result.error(msg)
+            }
+        }
+        "lighter_normal" => {
+            let args = call.decode<NormalArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for lighter_normal")
+            }
+            exec_normal(args) catch {
+                lighter.LighterError { msg } => mcp.Tool.Result.error(msg)
+            }
+        }
+        "lighter_mask" => {
+            let args = call.decode<MaskArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for lighter_mask")
+            }
+            exec_mask(args) catch {
+                lighter.LighterError { msg } => mcp.Tool.Result.error(msg)
+            }
+        }
+        "lighter_delight" => {
+            let args = call.decode<DelightArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for lighter_delight")
+            }
+            exec_delight(args) catch {
+                lighter.LighterError { msg } => mcp.Tool.Result.error(msg)
+            }
+        }
+        "lighter_relight" => {
+            let args = call.decode<RelightArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for lighter_relight")
+            }
+            exec_relight(args) catch {
+                lighter.LighterError { msg } => mcp.Tool.Result.error(msg)
+            }
+        }
+        "lighter_pack" => {
+            let args = call.decode<PackArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for lighter_pack")
+            }
+            exec_pack(args) catch {
+                lighter.LighterError { msg } => mcp.Tool.Result.error(msg)
+            }
+        }
+        _ => mcp.Tool.Result.error("unknown tool '${call.name}'")
+    }
+}
+
+/// Run the blocking JSON-RPC 2.0 MCP server over stdin/stdout until EOF.
+pub fn serve_stdio() needs { std.sys.Fs, std.sys.Stdio } fails { lighter.LighterError } {
+    let session = create_session()?
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let ev_opt = runner.next(mut session) catch {
+            mcp.stdio.Error { message, .. } => fail lighter.LighterError { msg: message }
+        }
+        let .Some(ev) = ev_opt else {
+            break
+        }
+        match ev {
+            .CallTool { call } => {
+                let res = dispatch_tool(call)
+                let _ = session.reply_tool(call.id, move res)
+                let _ = runner.flush(mut session) catch {
+                    mcp.stdio.Error { message, .. } => fail lighter.LighterError { msg: message }
+                }
+            }
+            _ => {}
+        }
+    }
+}

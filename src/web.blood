@@ -1,0 +1,370 @@
+/// WebAssembly exports for the local interactive Pixel Lighter studio editor.
+/// Compiled via: blood build lighter.web --target wasm32-unknown-unknown --emit cdylib -o web/lighter.wasm
+namespace lighter.web
+
+priv fn decode_preset(code: u32) -> lighter.Preset {
+    if code == 0 {
+        .Architecture
+    } else if code == 1 {
+        .Character
+    } else if code == 3 {
+        .Terrain
+    } else {
+        .Object
+    }
+}
+
+priv fn copy_out(src: [u8], mut dst: [u8]) -> u32 {
+    if dst.len() < src.len() {
+        return 0
+    }
+    for i in 0u64..src.len() {
+        dst[i] = src[i]
+    }
+    1
+}
+
+/// Generate a faceted normal map from straight-alpha RGBA bytes.
+/// `flags`: bit 0 = merge_outlines, bit 1 = invert_y, bit 2 = perceptual Lab (0 = exact RGB),
+///          bit 3 = use_manual_light_angle, bit 4 = hide_bg.
+@export("pl_normal")
+pub fn pl_normal(
+    albedo: [u8],
+    width: u32,
+    height: u32,
+    preset_code: u32,
+    shape_strength: f32,
+    normal_strength: f32,
+    smoothing: u32,
+    facets: f32,
+    flags: u32,
+    light_angle: f32,
+    light_influence: f32,
+    bg_rgb: u32,
+    mut out: [u8],
+) -> u32 {
+    let buf = lighter.PixelBuffer { width, height, data: albedo.to_vec() }
+    let opts = lighter.NormalOptions {
+        preset: decode_preset(preset_code)
+        shape_strength: shape_strength.to_f64()
+        normal_strength: normal_strength.to_f64()
+        smoothing
+        facets: facets.to_f64()
+        merge_outlines: (flags & 1) != 0
+        invert_y: (flags & 2) != 0
+        region_mode: if (flags & 4) != 0 { .Perceptual } else { .ExactRgb }
+        use_manual_light_angle: (flags & 8) != 0
+        painted_light_angle: light_angle.to_f64()
+        painted_light_influence: light_influence.to_f64()
+        hide_bg: (flags & 16) != 0
+        bg_r: ((bg_rgb >> 16) & 255).to_u8()
+        bg_g: ((bg_rgb >> 8) & 255).to_u8()
+        bg_b: (bg_rgb & 255).to_u8()
+    }
+    let res = lighter.generate_normal_map(buf, opts) catch { lighter.LighterError { .. } => return 0 }
+    copy_out(res.data.view_of(), mut out)
+}
+
+/// Generate a grayscale light mask from straight-alpha RGBA bytes.
+/// `flags`: bit 0 = perceptual Lab (0 = exact RGB), bit 1 = hide_bg.
+@export("pl_mask")
+pub fn pl_mask(
+    albedo: [u8],
+    width: u32,
+    height: u32,
+    strength: f32,
+    floor_v: f32,
+    ceiling_v: f32,
+    cavity: f32,
+    flags: u32,
+    bg_rgb: u32,
+    mut out: [u8],
+) -> u32 {
+    let buf = lighter.PixelBuffer { width, height, data: albedo.to_vec() }
+    let opts = lighter.MaskOptions {
+        strength: strength.to_f64()
+        floor: floor_v.to_f64()
+        ceiling: ceiling_v.to_f64()
+        cavity: cavity.to_f64()
+        region_mode: if (flags & 1) != 0 { .Perceptual } else { .ExactRgb }
+        hide_bg: (flags & 2) != 0
+        bg_r: ((bg_rgb >> 16) & 255).to_u8()
+        bg_g: ((bg_rgb >> 8) & 255).to_u8()
+        bg_b: (bg_rgb & 255).to_u8()
+    }
+    let res = lighter.generate_light_mask(buf, opts) catch { lighter.LighterError { .. } => return 0 }
+    copy_out(res.data.view_of(), mut out)
+}
+
+/// Estimate painted-light azimuth and correlation fit.
+/// Returns 1 if detected (writing [angle_deg, fit] into `out_angle_fit`), else 0.
+@export("pl_estimate")
+pub fn pl_estimate(
+    albedo: [u8],
+    width: u32,
+    height: u32,
+    mut out_angle_fit: [f32],
+) -> u32 {
+    if out_angle_fit.len() < 2 {
+        return 0
+    }
+    let buf = lighter.PixelBuffer { width, height, data: albedo.to_vec() }
+    match lighter.estimate_painted_light(buf) {
+        .Some(est) => {
+            out_angle_fit[0] = est.angle.to_f32()
+            out_angle_fit[1] = est.fit.to_f32()
+            1
+        }
+        .None => {
+            out_angle_fit[0] = 0.0
+            out_angle_fit[1] = 0.0
+            0
+        }
+    }
+}
+
+/// Divide out a painted directional light from albedo using the given normal map.
+@export("pl_delight")
+pub fn pl_delight(
+    albedo: [u8],
+    normals: [u8],
+    width: u32,
+    height: u32,
+    angle: f32,
+    influence: f32,
+    invert_y: u32,
+    mut out: [u8],
+) -> u32 {
+    let a_buf = lighter.PixelBuffer { width, height, data: albedo.to_vec() }
+    let n_opt: Option<lighter.PixelBuffer> = if normals.len() > 0 {
+        .Some(lighter.PixelBuffer { width, height, data: normals.to_vec() })
+    } else {
+        .None
+    }
+    let prep = lighter.prepare_lighting(a_buf, n_opt, .None) catch { lighter.LighterError { .. } => return 0 }
+    let res = lighter.remove_painted_light(
+        prep,
+        lighter.Delight { angle: angle.to_f64(), influence: influence.to_f64() },
+        invert_y != 0,
+    )
+    copy_out(res.data.view_of(), mut out)
+}
+
+/// Render live point-light relighting directly into `out`.
+/// `flags`: bit 0 = invert_y, bit 1 = has_delight, bit 2 = hide_bg.
+@export("pl_relight")
+pub fn pl_relight(
+    albedo: [u8],
+    normals: [u8],
+    mask: [u8],
+    width: u32,
+    height: u32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    brightness: f32,
+    ambient: f32,
+    mask_strength: f32,
+    falloff: f32,
+    color_rgb: u32,
+    flags: u32,
+    delight_angle: f32,
+    delight_influence: f32,
+    bg_rgb: u32,
+    mut out: [u8],
+) -> u32 {
+    let a_vec = albedo.to_vec()
+    if (flags & 4) != 0 {
+        let br = ((bg_rgb >> 16) & 255).to_u8()
+        let bg = ((bg_rgb >> 8) & 255).to_u8()
+        let bb = (bg_rgb & 255).to_u8()
+        let count = a_vec.len() / 4
+        for i in 0u64..count {
+            let at = i * 4
+            if a_vec[at] == br && a_vec[at + 1] == bg && a_vec[at + 2] == bb {
+                a_vec[at + 3] = 0
+            }
+        }
+    }
+    let a_buf = lighter.PixelBuffer { width, height, data: a_vec }
+    let n_opt: Option<lighter.PixelBuffer> = if normals.len() > 0 {
+        .Some(lighter.PixelBuffer { width, height, data: normals.to_vec() })
+    } else {
+        .None
+    }
+    let m_opt: Option<lighter.PixelBuffer> = if mask.len() > 0 {
+        .Some(lighter.PixelBuffer { width, height, data: mask.to_vec() })
+    } else {
+        .None
+    }
+    let opts = lighter.LightOptions {
+        x: lx.to_f64()
+        y: ly.to_f64()
+        height: lz.to_f64()
+        brightness: brightness.to_f64()
+        ambient: ambient.to_f64()
+        mask_strength: mask_strength.to_f64()
+        falloff_radius: falloff.to_f64()
+        color_r: ((color_rgb >> 16) & 255).to_u8()
+        color_g: ((color_rgb >> 8) & 255).to_u8()
+        color_b: (color_rgb & 255).to_u8()
+        invert_y: (flags & 1) != 0
+        has_delight: (flags & 2) != 0
+        delight_angle: delight_angle.to_f64()
+        delight_influence: delight_influence.to_f64()
+    }
+    let res = lighter.render_lighting(a_buf, n_opt, opts, m_opt) catch { lighter.LighterError { .. } => return 0 }
+    copy_out(res.data.view_of(), mut out)
+}
+
+/// Apply JSON-encoded Moonfell-style surface hints in-place on normal and/or mask RGBA buffers.
+@export("pl_apply_hints")
+pub fn pl_apply_hints(
+    mut normal: [u8],
+    mut mask: [u8],
+    width: u32,
+    height: u32,
+    hints_json: [u8],
+    normal_strength: f32,
+    invert_y: u32,
+) -> u32 {
+    let txt = std.text.from_utf8_slice(hints_json) catch { std.Malformed { .. } => return 0 }
+    let hints = std.json.decode<lighter.HintSet>(txt) catch { std.json.Bad { .. } => return 0 }
+    if normal.len() > 0 && hints.normal_groups.len() > 0 {
+        let n_buf = lighter.PixelBuffer { width, height, data: normal.to_vec() }
+        lighter.apply_normal_hints(mut n_buf, hints.normal_groups.view_of(), normal_strength.to_f64(), invert_y != 0) catch {
+            lighter.LighterError { .. } => return 0
+        }
+        let _ = copy_out(n_buf.data.view_of(), mut normal)
+    }
+    if mask.len() > 0 && hints.mask_groups.len() > 0 {
+        let m_buf = lighter.PixelBuffer { width, height, data: mask.to_vec() }
+        lighter.apply_mask_hints(mut m_buf, hints.mask_groups.view_of()) catch {
+            lighter.LighterError { .. } => return 0
+        }
+        let _ = copy_out(m_buf.data.view_of(), mut mask)
+    }
+    1
+}
+
+/// Predecode albedo, normal map, and optional light mask into a cached handle for fast 60fps relighting.
+/// Returns opaque non-zero handle (`u64`), or `0` on invalid input. Free with `pl_prep_free`.
+@export("pl_prep_create")
+pub fn pl_prep_create(
+    albedo: [u8],
+    normals: [u8],
+    mask: [u8],
+    width: u32,
+    height: u32,
+    hide_bg: u32,
+    bg_rgb: u32,
+) -> u64 {
+    let a_vec = albedo.to_vec()
+    if hide_bg != 0 {
+        let br = ((bg_rgb >> 16) & 255).to_u8()
+        let bg = ((bg_rgb >> 8) & 255).to_u8()
+        let bb = (bg_rgb & 255).to_u8()
+        let count = a_vec.len() / 4
+        for i in 0u64..count {
+            let at = i * 4
+            if a_vec[at] == br && a_vec[at + 1] == bg && a_vec[at + 2] == bb {
+                a_vec[at + 3] = 0
+            }
+        }
+    }
+    let a_buf = lighter.PixelBuffer { width, height, data: a_vec }
+    let n_opt: Option<lighter.PixelBuffer> = if normals.len() > 0 {
+        .Some(lighter.PixelBuffer { width, height, data: normals.to_vec() })
+    } else {
+        .None
+    }
+    let m_opt: Option<lighter.PixelBuffer> = if mask.len() > 0 {
+        .Some(lighter.PixelBuffer { width, height, data: mask.to_vec() })
+    } else {
+        .None
+    }
+    let prep = lighter.prepare_lighting(a_buf, n_opt, m_opt) catch {
+        lighter.LighterError { .. } => return 0u64
+    }
+    match std.hot.try_box_new<lighter.PreparedLighting>(move prep) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+/// Render a relit frame from a cached `PreparedLighting` handle (zero sRGB decode or normal normalization).
+@export("pl_prep_relight")
+pub fn pl_prep_relight(
+    handle: u64,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    brightness: f32,
+    ambient: f32,
+    mask_strength: f32,
+    falloff: f32,
+    color_rgb: u32,
+    flags: u32,
+    delight_angle: f32,
+    delight_influence: f32,
+    mut out: [u8],
+) -> u32 {
+    if handle == 0u64 {
+        return 0
+    }
+    let opts = lighter.LightOptions {
+        x: lx.to_f64()
+        y: ly.to_f64()
+        height: lz.to_f64()
+        brightness: brightness.to_f64()
+        ambient: ambient.to_f64()
+        mask_strength: mask_strength.to_f64()
+        falloff_radius: falloff.to_f64()
+        color_r: ((color_rgb >> 16) & 255).to_u8()
+        color_g: ((color_rgb >> 8) & 255).to_u8()
+        color_b: (color_rgb & 255).to_u8()
+        invert_y: (flags & 1) != 0
+        has_delight: (flags & 2) != 0
+        delight_angle: delight_angle.to_f64()
+        delight_influence: delight_influence.to_f64()
+    }
+    let rendered = std.hot.try_with_box<lighter.PreparedLighting, lighter.PixelBuffer>(handle) { prep =>
+        lighter.render_prepared_lighting(prep, opts)
+    }
+    match move rendered {
+        .Some(res) => copy_out(res.data.view_of(), mut out)
+        .None => 0
+    }
+}
+
+/// Render a delit albedo frame from a cached `PreparedLighting` handle.
+@export("pl_prep_delight")
+pub fn pl_prep_delight(
+    handle: u64,
+    angle: f32,
+    influence: f32,
+    invert_y: u32,
+    mut out: [u8],
+) -> u32 {
+    if handle == 0u64 {
+        return 0
+    }
+    let d = lighter.Delight { angle: angle.to_f64(), influence: influence.to_f64() }
+    let inv = invert_y != 0
+    let rendered = std.hot.try_with_box<lighter.PreparedLighting, lighter.PixelBuffer>(handle) { prep =>
+        lighter.remove_painted_light(prep, d, inv)
+    }
+    match move rendered {
+        .Some(res) => copy_out(res.data.view_of(), mut out)
+        .None => 0
+    }
+}
+
+/// Free a cached `PreparedLighting` handle created by `pl_prep_create`.
+@export("pl_prep_free")
+pub fn pl_prep_free(handle: u64) -> u32 {
+    if handle == 0u64 {
+        return 0
+    }
+    if std.hot.try_box_drop<lighter.PreparedLighting>(handle) { 1 } else { 0 }
+}

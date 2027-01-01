@@ -1,0 +1,192 @@
+namespace lighter
+
+pub const RED_LUMINANCE: f64 = 0.2126
+pub const GREEN_LUMINANCE: f64 = 0.7152
+pub const BLUE_LUMINANCE: f64 = 0.0722
+pub const CONSTANT_LUMINANCE: f64 = 0.75
+pub const LUMINANCE_EPSILON: f64 = 0.00001
+
+const SRGB_DECODE_LIMIT: f64 = 0.04045
+const SRGB_ENCODE_LIMIT: f64 = 0.0031308
+const SRGB_LINEAR_FACTOR: f64 = 12.92
+const SRGB_OFFSET: f64 = 0.055
+const SRGB_SCALE: f64 = 1.055
+const SRGB_GAMMA: f64 = 2.4
+
+const D65_X: f64 = 0.95047
+const D65_Y: f64 = 1.0
+const D65_Z: f64 = 1.08883
+const LAB_EPSILON: f64 = 0.008856451679035631
+const LAB_KAPPA: f64 = 903.2962962962963
+
+/// JavaScript-compatible Math.round (rounds half-way values toward +infinity).
+pub fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+/// Round and clamp an f64 into [0, 255].
+pub fn clamp_u8(x: f64) -> u8 {
+    let r = js_round(x)
+    if r <= 0.0 {
+        return 0
+    }
+    if r >= 255.0 {
+        return 255
+    }
+    r.to_u8()
+}
+
+/// Clamp f64 to [lo, hi].
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
+}
+
+/// Rec. 709 relative luminance in [0, 1] from straight-alpha RGBA bytes at `at`.
+pub fn pixel_luminance(data: [u8], at: u64) -> f64 {
+    (RED_LUMINANCE * data[at].to_f64()
+        + GREEN_LUMINANCE * data[at + 1].to_f64()
+        + BLUE_LUMINANCE * data[at + 2].to_f64()) / 255.0
+}
+
+/// Decode a single sRGB channel byte (0..255) to linear light [0, 1].
+pub fn srgb_byte_to_linear(value: u8) -> f64 {
+    let c = value.to_f64() / 255.0
+    if c <= SRGB_DECODE_LIMIT {
+        c / SRGB_LINEAR_FACTOR
+    } else {
+        std.f64.pow((c + SRGB_OFFSET) / SRGB_SCALE, SRGB_GAMMA)
+    }
+}
+
+/// Precompute the 256-entry sRGB -> linear lookup table.
+pub fn srgb_linear_lut() -> Vec<f64> {
+    let lut = Vec.with_capacity<f64>(256)
+    for i in 0u64..256 {
+        lut.push(srgb_byte_to_linear(i.to_u8()))
+    }
+    lut
+}
+
+/// Encode a linear light value [0, 1] into an sRGB byte (0..255).
+pub fn linear_to_srgb_byte(value: f64) -> u8 {
+    let clamped = clamp_f64(value, 0.0, 1.0)
+    let encoded = if clamped <= SRGB_ENCODE_LIMIT {
+        clamped * SRGB_LINEAR_FACTOR
+    } else {
+        SRGB_SCALE * std.f64.pow(clamped, 1.0 / SRGB_GAMMA) - SRGB_OFFSET
+    }
+    clamp_u8(encoded * 255.0)
+}
+
+const SRGB_LUT_BUCKETS: u64 = 4096
+const SRGB_LINEAR_BYTE_SCALE: f64 = 3294.6
+
+/// Exact pow-free linear -> sRGB encoder (4096-bucket lower bound + 255 exact thresholds).
+/// Matches `linear_to_srgb_byte` without calling `pow()` in hot relighting loops.
+pub struct SrgbEncoder {
+    lo: Vec<u8>
+    thresh: Vec<f64>
+}
+
+pub fn srgb_encoder() -> SrgbEncoder {
+    let lo = Vec.with_capacity<u8>(SRGB_LUT_BUCKETS + 1)
+    let inv = 1.0 / SRGB_LUT_BUCKETS.to_f64()
+    for i in 0u64..(SRGB_LUT_BUCKETS + 1) {
+        lo.push(linear_to_srgb_byte(i.to_f64() * inv))
+    }
+    let thresh = Vec.with_capacity<f64>(256)
+    for k in 0u64..255 {
+        let c_mid = (k.to_f64() + 0.5) / 255.0
+        let t = if c_mid <= SRGB_DECODE_LIMIT {
+            c_mid / SRGB_LINEAR_FACTOR
+        } else {
+            std.f64.pow((c_mid + SRGB_OFFSET) / SRGB_SCALE, SRGB_GAMMA)
+        }
+        thresh.push(t)
+    }
+    thresh.push(2.0)
+    SrgbEncoder { lo, thresh }
+}
+
+pub fn SrgbEncoder.encode(enc: SrgbEncoder, value: f64) -> u8 {
+    if value <= 0.0 {
+        return 0
+    }
+    if value >= 1.0 {
+        return 255
+    }
+    if value <= SRGB_ENCODE_LIMIT {
+        return std.f64.floor(value * SRGB_LINEAR_BYTE_SCALE + 0.5).to_u8()
+    }
+    let idx = (value * SRGB_LUT_BUCKETS.to_f64()).to_u64()
+    let b = enc.lo[idx]
+    if b < 255 && value >= enc.thresh[b.to_u64()] {
+        b + 1
+    } else {
+        b
+    }
+}
+
+/// 3D vector helper.
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn unit3(v: Vec3) -> Vec3 {
+    let len = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if len == 0.0 {
+        return Vec3 { x: v.x, y: v.y, z: v.z }
+    }
+    Vec3 { x: v.x / len, y: v.y / len, z: v.z / len }
+}
+
+/// CIELAB triplet (L*, a*, b*) under D65 white point.
+@derive(Copy)
+pub struct Lab {
+    pub l: f64
+    pub a: f64
+    pub b: f64
+}
+
+priv fn lab_pivot(v: f64) -> f64 {
+    if v > LAB_EPSILON {
+        std.f64.cbrt(v)
+    } else {
+        (LAB_KAPPA * v + 16.0) / 116.0
+    }
+}
+
+/// Convert sRGB bytes (0..255) to CIELAB D65 using a precomputed sRGB->linear LUT.
+pub fn rgb_to_lab(r: u8, g: u8, b: u8, lut: [f64]) -> Lab {
+    let lr = lut[r.to_u64()]
+    let lg = lut[g.to_u64()]
+    let lb = lut[b.to_u64()]
+    let x = lab_pivot((lr * 0.4124564 + lg * 0.3575761 + lb * 0.1804375) / D65_X)
+    let y = lab_pivot((lr * 0.2126729 + lg * 0.7151522 + lb * 0.0721750) / D65_Y)
+    let z = lab_pivot((lr * 0.0193339 + lg * 0.1191920 + lb * 0.9503041) / D65_Z)
+    Lab {
+        l: 116.0 * y - 16.0
+        a: 500.0 * (x - y)
+        b: 200.0 * (y - z)
+    }
+}
+
+pub fn lab_dist_sq(p: Lab, q: Lab) -> f64 {
+    let dl = p.l - q.l
+    let da = p.a - q.a
+    let db = p.b - q.b
+    dl * dl + da * da + db * db
+}

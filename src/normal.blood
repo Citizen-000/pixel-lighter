@@ -1,0 +1,766 @@
+namespace lighter
+
+const PERCENT: f64 = 100.0
+const BEVEL_POW_SQRT: f64 = 0.5
+const BEVEL_POW_LINEAR: f64 = 1.0
+const BEVEL_POW_PIVOT: f64 = 0.5
+const PAINTED_LIGHT_TILT_GAIN: f64 = 3.0
+const ESTIMATE_FADE_LOW: f64 = 0.2
+const ESTIMATE_FADE_HIGH: f64 = 0.45
+const CENTER_SMOOTHING_WEIGHT: f64 = 2.0
+const AZIMUTH_STEP: f64 = 0.7853981633974483
+const FACET_DIRECTION_STEP: f64 = 1.5707963267948966
+const NORMAL_CHANNEL_SCALE: f64 = 127.5
+const FRONT_FACING_LIMIT: f64 = 0.12
+const TILT_LOW: f64 = 0.3
+const TILT_MEDIUM: f64 = 0.6
+const TILT_HIGH: f64 = 0.85
+const TILT_LEVEL_LOW: f64 = 0.24
+const TILT_LEVEL_MEDIUM: f64 = 0.48
+const TILT_LEVEL_HIGH: f64 = 0.72
+const TILT_LEVEL_MAX: f64 = 0.9
+const ARCHITECTURE_TILT: f64 = 0.6
+const ARCHITECTURE_FLAT_LIMIT: f64 = 0.06
+const ARCHITECTURE_EDGE_TILT: f64 = 0.35
+const ARCHITECTURE_EDGE_MIN_LENGTH: u64 = 12
+const FACET_AREA_BASE: f64 = 180.0
+const FACET_AREA_SCALE: f64 = 1.1
+const FACET_REFERENCE_SIDE: f64 = 64.0
+const FACET_MAX_SPRITE_SCALE: f64 = 2.0
+const FACET_MIN_REGION_AREA: u64 = 8
+const FACET_TILT_LIMIT: f64 = 0.35
+const FACET_MIN_SUPPORT: u64 = 2
+const FACET_SUPPORT_BASE: f64 = 1.5
+const FACET_SUPPORT_RANGE: f64 = 0.75
+const FACET_DOT_LIMIT: f64 = 0.7
+const FACET_DOT_RANGE: f64 = 0.1
+const DIRECTION_EPSILON: f64 = 0.001
+const SPECKLE_MAX_PIXELS: u64 = 2
+const DEG_TO_RAD: f64 = 0.017453292519943295
+
+@derive(Copy)
+priv struct HeightProfile {
+    silhouette: f64
+    cap: f64
+    luminance: f64
+}
+
+priv fn height_profile(preset: Preset) -> HeightProfile {
+    match preset {
+        .Architecture => HeightProfile { silhouette: 0.0, cap: 16.0, luminance: 3.5 }
+        .Character => HeightProfile { silhouette: 0.65, cap: 8.0, luminance: 1.2 }
+        .Object => HeightProfile { silhouette: 0.65, cap: 16.0, luminance: 2.1 }
+        .Terrain => HeightProfile { silhouette: 0.12, cap: 16.0, luminance: 4.0 }
+    }
+}
+
+priv fn wrap_angle_deg(angle: f64) -> f64 {
+    let r = js_round(angle).to_i64()
+    let m = ((r % 360) + 360) % 360
+    m.to_f64()
+}
+
+/// Clamp and normalize NormalOptions to valid parameter ranges.
+pub fn normalize_normal_options(opts: NormalOptions) -> NormalOptions {
+    NormalOptions {
+        preset: opts.preset
+        shape_strength: js_round(clamp_f64(opts.shape_strength, 0.0, 200.0))
+        normal_strength: js_round(clamp_f64(opts.normal_strength, 0.0, 300.0))
+        smoothing: if opts.smoothing > 6 { 6 } else { opts.smoothing }
+        facets: js_round(clamp_f64(opts.facets, 0.0, 100.0))
+        merge_outlines: opts.merge_outlines
+        invert_y: opts.invert_y
+        region_mode: opts.region_mode
+        use_manual_light_angle: opts.use_manual_light_angle
+        painted_light_angle: wrap_angle_deg(opts.painted_light_angle)
+        painted_light_influence: js_round(clamp_f64(opts.painted_light_influence, 0.0, 100.0))
+        hide_bg: opts.hide_bg
+        bg_r: opts.bg_r
+        bg_g: opts.bg_g
+        bg_b: opts.bg_b
+        include_continuous: opts.include_continuous
+    }
+}
+
+priv fn quantize_dir(v: Vec3, preset: Preset, scale: f64) -> Vec3 {
+    let u = unit3(v)
+    let tilt = std.f64.hypot(u.x, u.y)
+    if tilt < FRONT_FACING_LIMIT {
+        return vec3(0.0, 0.0, 1.0)
+    }
+    let angle = js_round(std.f64.atan2(u.y, u.x) / AZIMUTH_STEP) * AZIMUTH_STEP
+    let elevation = match preset {
+        .Architecture => {
+            let e = ARCHITECTURE_TILT * scale
+            if e < TILT_LEVEL_MAX { e } else { TILT_LEVEL_MAX }
+        }
+        _ => {
+            if tilt < TILT_LOW {
+                TILT_LEVEL_LOW
+            } else if tilt < TILT_MEDIUM {
+                TILT_LEVEL_MEDIUM
+            } else if tilt < TILT_HIGH {
+                TILT_LEVEL_HIGH
+            } else {
+                TILT_LEVEL_MAX
+            }
+        }
+    }
+    let ez_sq = 1.0 - elevation * elevation
+    let ez = if ez_sq > 0.0 { std.f64.sqrt(ez_sq) } else { 0.0 }
+    vec3(std.f64.cos(angle) * elevation, std.f64.sin(angle) * elevation, ez)
+}
+
+priv fn sample_normal_at(
+    pixel: u64,
+    w: u64,
+    h: u64,
+    fg: [u8],
+    field: [f64],
+    scale: f64,
+    use_light: bool,
+    light_x: f64,
+    light_y: f64,
+    light_sig: [f64],
+) -> Vec3 {
+    let x = pixel % w
+    let y = pixel / w
+    let center = field[pixel]
+    let r_val = if x + 1 < w && fg[pixel + 1] != 0 { field[pixel + 1] } else { center }
+    let l_val = if x > 0 && fg[pixel - 1] != 0 { field[pixel - 1] } else { center }
+    let d_val = if y + 1 < h && fg[pixel + w] != 0 { field[pixel + w] } else { center }
+    let u_val = if y > 0 && fg[pixel - w] != 0 { field[pixel - w] } else { center }
+    let dx = r_val - l_val
+    let dy = d_val - u_val
+    if !use_light {
+        return unit3(vec3(-dx * scale, dy * scale, 1.0))
+    }
+    let tilt = light_sig[pixel]
+    unit3(vec3(-dx * scale + light_x * tilt, dy * scale + light_y * tilt, 1.0))
+}
+
+priv fn align_straight_architecture_edges(
+    mut dirs: Vec<f64>,
+    fg: [u8],
+    w: u64,
+    h: u64,
+    sprite_scale: f64,
+    strength: f64,
+) {
+    let n = w * h
+    let raw_depth = js_round(sprite_scale * 2.0).to_u64()
+    let depth = if raw_depth < 1 { 1u64 } else { raw_depth }
+    let min_length = if depth * 4 > ARCHITECTURE_EDGE_MIN_LENGTH {
+        depth * 4
+    } else {
+        ARCHITECTURE_EDGE_MIN_LENGTH
+    }
+    let dist = Vec.filled<u64>(n, depth)
+    let edge_x = Vec.filled<i32>(n, 0)
+    let edge_y = Vec.filled<i32>(n, 0)
+
+    for pass in 0u64..4 {
+        let horizontal = pass < 2
+        let side: i64 = if (pass % 2) == 0 { -1 } else { 1 }
+        let line_count = if horizontal { h } else { w }
+        let line_length = if horizontal { w } else { h }
+        let line_stride = if horizontal { w } else { 1u64 }
+        let pixel_stride = if horizontal { 1u64 } else { w }
+        let lc_i = line_count.to_i64()
+
+        for line in 0u64..line_count {
+            let start = line * line_stride
+            let adj_line = line.to_i64() + side
+            let outside = adj_line < 0 || adj_line >= lc_i
+            let run_start: u64 = 0
+
+            for offset in 0u64..(line_length + 1) {
+                let cont = if offset < line_length {
+                    let pixel = start + offset * pixel_stride
+                    if fg[pixel] != 0 {
+                        if outside {
+                            true
+                        } else {
+                            let adj_p = (adj_line.to_u64()) * line_stride + offset * pixel_stride
+                            fg[adj_p] == 0
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+
+                if cont {
+                    continue
+                }
+
+                if offset - run_start >= min_length {
+                    for along in run_start..offset {
+                        for step in 0u64..depth {
+                            let inside = line.to_i64() - step.to_i64() * side
+                            if inside < 0 || inside >= lc_i {
+                                break
+                            }
+                            let p = inside.to_u64() * line_stride + along * pixel_stride
+                            if fg[p] == 0 {
+                                break
+                            }
+                            if step > dist[p] {
+                                continue
+                            }
+                            if step < dist[p] {
+                                dist[p] = step
+                                edge_x[p] = 0
+                                edge_y[p] = 0
+                            }
+                            if horizontal {
+                                edge_y[p] -= side.to_i32()
+                            } else {
+                                edge_x[p] += side.to_i32()
+                            }
+                        }
+                    }
+                }
+                run_start = offset + 1
+            }
+        }
+    }
+
+    let depth_f = depth.to_f64()
+    for p in 0u64..n {
+        let ex = edge_x[p].to_f64()
+        let ey = edge_y[p].to_f64()
+        let len = std.f64.hypot(ex, ey)
+        if len == 0.0 {
+            continue
+        }
+        let tilt = ARCHITECTURE_EDGE_TILT * strength * (1.0 - dist[p].to_f64() / depth_f)
+        let tz_sq = 1.0 - tilt * tilt
+        let tz = if tz_sq > 0.0 { std.f64.sqrt(tz_sq) } else { 0.0 }
+        dirs[p * 3] = (ex * tilt) / len
+        dirs[p * 3 + 1] = (ey * tilt) / len
+        dirs[p * 3 + 2] = tz
+    }
+}
+
+priv fn in_u64_list(list: [u64], value: u64) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Generate a faceted normal map and all intermediate geometry buffers.
+pub fn generate_normal_geometry(
+    albedo: PixelBuffer,
+    raw_options: NormalOptions,
+) -> NormalGeometry fails { LighterError } {
+    albedo.validate()?
+    let options = normalize_normal_options(raw_options)
+    let seg = segment_source(
+        albedo,
+        options.region_mode,
+        options.hide_bg,
+        options.bg_r,
+        options.bg_g,
+        options.bg_b,
+    )?
+    let w = seg.width
+    let h = seg.height
+    let n = seg.count
+
+    let dist = silhouette_distance(seg)
+    let thin = detect_thin_outlines(seg)
+    let painted = estimate_painted_light(albedo)
+
+    let influence = options.painted_light_influence / PERCENT
+    let angle_deg = options.painted_light_angle
+    if influence > 0.0 && !options.use_manual_light_angle {
+        if painted is .Some(est) {
+            angle_deg = est.angle
+            let fade = clamp_f64(
+                (est.fit - ESTIMATE_FADE_LOW) / (ESTIMATE_FADE_HIGH - ESTIMATE_FADE_LOW),
+                0.0,
+                1.0,
+            )
+            influence *= fade
+        } else {
+            influence = 0.0
+        }
+    }
+
+    let raw_scale = std.f64.sqrt(seg.foreground_area.to_f64()) / FACET_REFERENCE_SIDE
+    let sprite_scale = if raw_scale < FACET_MAX_SPRITE_SCALE {
+        raw_scale
+    } else {
+        FACET_MAX_SPRITE_SCALE
+    }
+    let profile = height_profile(options.preset)
+    let scale = options.shape_strength / PERCENT
+    let range = seg.hi - seg.lo
+    let bevel_pow = clamp_f64(
+        BEVEL_POW_SQRT + (sprite_scale - BEVEL_POW_PIVOT) * 0.5,
+        BEVEL_POW_SQRT,
+        BEVEL_POW_LINEAR,
+    )
+    let sqrt_cap = std.f64.sqrt(profile.cap)
+
+    // 1. Build height field from silhouette bevel + normalized luminance
+    let field = Vec.filled<f64>(n, 0.0)
+    for i in 0u64..n {
+        if seg.fg[i] == 0 {
+            continue
+        }
+        let d_clamped = if dist[i] < profile.cap { dist[i] } else { profile.cap }
+        let convex = std.f64.pow(d_clamped / profile.cap, bevel_pow) * profile.silhouette * sqrt_cap
+        let norm_lum = if range > LUMINANCE_EPSILON {
+            (seg.lum[i] - seg.lo) / range
+        } else {
+            CONSTANT_LUMINANCE
+        }
+        let lum_part = norm_lum * profile.luminance * (1.0 - influence)
+        field[i] = convex + lum_part
+    }
+
+    // 2. Iterative 4-neighbor foreground-masked smoothing
+    for _pass in 0u32..options.smoothing {
+        let blurred = Vec.filled<f64>(n, 0.0)
+        for i in 0u64..n {
+            if seg.fg[i] == 0 {
+                continue
+            }
+            let x = i % w
+            let y = i / w
+            let sum = field[i] * CENTER_SMOOTHING_WEIGHT
+            let cnt = CENTER_SMOOTHING_WEIGHT
+            if x > 0 && seg.fg[i - 1] != 0 {
+                sum += field[i - 1]
+                cnt += 1.0
+            }
+            if x + 1 < w && seg.fg[i + 1] != 0 {
+                sum += field[i + 1]
+                cnt += 1.0
+            }
+            if y > 0 && seg.fg[i - w] != 0 {
+                sum += field[i - w]
+                cnt += 1.0
+            }
+            if y + 1 < h && seg.fg[i + w] != 0 {
+                sum += field[i + w]
+                cnt += 1.0
+            }
+            blurred[i] = sum / cnt
+        }
+        field = move blurred
+    }
+
+    // 3. Continuous gradient normals + painted-light tilt
+    let use_light = influence > 0.0
+    let light_sig = if use_light {
+        painted_light_signal(w, h, seg.fg.view_of(), seg.foreground_area, seg.lum.view_of())
+    } else {
+        Vec.filled<f64>(n, 0.0)
+    }
+    let angle_rad = angle_deg * DEG_TO_RAD
+    let light_x = std.f64.cos(angle_rad) * influence * PAINTED_LIGHT_TILT_GAIN
+    let light_y = std.f64.sin(angle_rad) * influence * PAINTED_LIGHT_TILT_GAIN
+
+    let dirs = Vec.filled<f64>(n * 3, 0.0)
+    for i in 0u64..n {
+        if seg.fg[i] == 0 {
+            continue
+        }
+        let v = sample_normal_at(
+            i,
+            w,
+            h,
+            seg.fg.view_of(),
+            field.view_of(),
+            scale,
+            use_light,
+            light_x,
+            light_y,
+            light_sig.view_of(),
+        )
+        dirs[i * 3] = v.x
+        dirs[i * 3 + 1] = v.y
+        dirs[i * 3 + 2] = v.z
+    }
+
+    let continuous_directions: Option<Vec<f64>> = if options.include_continuous {
+        .Some(dirs.clone())
+    } else {
+        .None
+    }
+
+    // 4. Cluster averaging + scale-adaptive facet splitting + 8-azimuth quantization
+    let facet_strength = options.facets / PERCENT
+    let raw_min_area = js_round((FACET_AREA_BASE - options.facets * FACET_AREA_SCALE) * sprite_scale)
+    let min_facet_area = if raw_min_area > FACET_MIN_REGION_AREA.to_f64() {
+        raw_min_area.to_u64()
+    } else {
+        FACET_MIN_REGION_AREA
+    }
+    let facet_support_factor = FACET_SUPPORT_BASE - facet_strength * FACET_SUPPORT_RANGE
+    let facet_dot_limit = FACET_DOT_LIMIT + facet_strength * FACET_DOT_RANGE
+    let is_arch = match options.preset {
+        .Architecture => true
+        _ => false
+    }
+
+    for ci in 0u64..seg.clusters.len() {
+        let plen = seg.clusters[ci].pixels.len()
+        if plen == 0 {
+            continue
+        }
+        let sx = 0.0
+        let sy = 0.0
+        let sz = 0.0
+        for pi in 0u64..plen {
+            let p = seg.clusters[ci].pixels[pi]
+            let dx = dirs[p * 3]
+            let dy = dirs[p * 3 + 1]
+            if is_arch && std.f64.hypot(dx, dy) < ARCHITECTURE_FLAT_LIMIT {
+                continue
+            }
+            sx += dx
+            sy += dy
+            sz += dirs[p * 3 + 2]
+        }
+        if sz == 0.0 {
+            sx = 0.0
+            sy = 0.0
+            sz = 1.0
+        }
+        let avg = unit3(vec3(sx, sy, sz))
+
+        // 5 fixed facet buckets: 0..3 = cardinal quadrants, 4 = front-facing
+        let b0: Vec<u64> = []
+        let b1: Vec<u64> = []
+        let b2: Vec<u64> = []
+        let b3: Vec<u64> = []
+        let b4: Vec<u64> = []
+        let do_split = options.facets > 0.0 && plen >= min_facet_area
+        if do_split {
+            for pi in 0u64..plen {
+                let p = seg.clusters[ci].pixels[pi]
+                let dx = dirs[p * 3]
+                let dy = dirs[p * 3 + 1]
+                let tilt = std.f64.hypot(dx, dy)
+                if tilt > FACET_TILT_LIMIT {
+                    let q = js_round(std.f64.atan2(dy, dx) / FACET_DIRECTION_STEP).to_i64()
+                    let slot = ((q % 4) + 4) % 4
+                    if slot == 0 {
+                        b0.push(p)
+                    } else if slot == 1 {
+                        b1.push(p)
+                    } else if slot == 2 {
+                        b2.push(p)
+                    } else {
+                        b3.push(p)
+                    }
+                } else {
+                    b4.push(p)
+                }
+            }
+        }
+
+        let raw_sup = std.f64.ceil(std.f64.sqrt(plen.to_f64()) * facet_support_factor)
+        let min_support = if raw_sup > FACET_MIN_SUPPORT.to_f64() {
+            raw_sup.to_u64()
+        } else {
+            FACET_MIN_SUPPORT
+        }
+        let supported: Vec<Vec<u64>> = []
+        if b0.len() >= min_support { supported.push(move b0) }
+        if b1.len() >= min_support { supported.push(move b1) }
+        if b2.len() >= min_support { supported.push(move b2) }
+        if b3.len() >= min_support { supported.push(move b3) }
+        if b4.len() >= min_support { supported.push(move b4) }
+
+        let allow = false
+        if supported.len() >= 2 {
+            let means: Vec<Vec3> = []
+            for gi in 0u64..supported.len() {
+                let gx = 0.0
+                let gy = 0.0
+                let gz = 0.0
+                for j in 0u64..supported[gi].len() {
+                    let p = supported[gi][j]
+                    gx += dirs[p * 3]
+                    gy += dirs[p * 3 + 1]
+                    gz += dirs[p * 3 + 2]
+                }
+                means.push(unit3(vec3(gx, gy, gz)))
+            }
+            for i in 0u64..means.len() {
+                for j in 0u64..i {
+                    let dot = means[i].x * means[j].x + means[i].y * means[j].y + means[i].z * means[j].z
+                    if dot < facet_dot_limit {
+                        allow = true
+                    }
+                }
+            }
+        }
+
+        let base = quantize_dir(avg, options.preset, scale)
+        for pi in 0u64..plen {
+            let p = seg.clusters[ci].pixels[pi]
+            dirs[p * 3] = base.x
+            dirs[p * 3 + 1] = base.y
+            dirs[p * 3 + 2] = base.z
+        }
+        if allow {
+            for gi in 0u64..supported.len() {
+                let gx = 0.0
+                let gy = 0.0
+                let gz = 0.0
+                for j in 0u64..supported[gi].len() {
+                    let p = supported[gi][j]
+                    let v = sample_normal_at(
+                        p,
+                        w,
+                        h,
+                        seg.fg.view_of(),
+                        field.view_of(),
+                        scale,
+                        use_light,
+                        light_x,
+                        light_y,
+                        light_sig.view_of(),
+                    )
+                    gx += v.x
+                    gy += v.y
+                    gz += v.z
+                }
+                let qv = quantize_dir(vec3(gx, gy, gz), options.preset, scale)
+                for j in 0u64..supported[gi].len() {
+                    let p = supported[gi][j]
+                    dirs[p * 3] = qv.x
+                    dirs[p * 3 + 1] = qv.y
+                    dirs[p * 3 + 2] = qv.z
+                }
+            }
+        }
+    }
+
+    // 5. Propagate normals into thin dark outlines via BFS
+    let queue = Vec.filled<u64>(n, 0)
+    if options.merge_outlines {
+        let assigned = Vec.filled<u8>(n, 0)
+        let head: u64 = 0
+        let tail: u64 = 0
+        for i in 0u64..n {
+            if seg.fg[i] != 0 && thin[i] == 0 {
+                assigned[i] = 1
+                queue[tail] = i
+                tail += 1
+            }
+        }
+        while head < tail {
+            let p = queue[head]
+            head += 1
+            let x = p % w
+            let y = p / w
+            if x > 0 && seg.fg[p - 1] != 0 && assigned[p - 1] == 0 {
+                assigned[p - 1] = 1
+                dirs[(p - 1) * 3] = dirs[p * 3]
+                dirs[(p - 1) * 3 + 1] = dirs[p * 3 + 1]
+                dirs[(p - 1) * 3 + 2] = dirs[p * 3 + 2]
+                queue[tail] = p - 1
+                tail += 1
+            }
+            if x + 1 < w && seg.fg[p + 1] != 0 && assigned[p + 1] == 0 {
+                assigned[p + 1] = 1
+                dirs[(p + 1) * 3] = dirs[p * 3]
+                dirs[(p + 1) * 3 + 1] = dirs[p * 3 + 1]
+                dirs[(p + 1) * 3 + 2] = dirs[p * 3 + 2]
+                queue[tail] = p + 1
+                tail += 1
+            }
+            if y > 0 && seg.fg[p - w] != 0 && assigned[p - w] == 0 {
+                assigned[p - w] = 1
+                dirs[(p - w) * 3] = dirs[p * 3]
+                dirs[(p - w) * 3 + 1] = dirs[p * 3 + 1]
+                dirs[(p - w) * 3 + 2] = dirs[p * 3 + 2]
+                queue[tail] = p - w
+                tail += 1
+            }
+            if y + 1 < h && seg.fg[p + w] != 0 && assigned[p + w] == 0 {
+                assigned[p + w] = 1
+                dirs[(p + w) * 3] = dirs[p * 3]
+                dirs[(p + w) * 3 + 1] = dirs[p * 3 + 1]
+                dirs[(p + w) * 3 + 2] = dirs[p * 3 + 2]
+                queue[tail] = p + w
+                tail += 1
+            }
+        }
+    }
+
+    // 6. Absorb <=2 px same-direction speckles within the same label
+    let seen = Vec.filled<u8>(n, 0)
+    for i in 0u64..n {
+        if seg.fg[i] == 0 || seen[i] != 0 {
+            continue
+        }
+        let group: Vec<u64> = []
+        let head: u64 = 0
+        let tail: u64 = 1
+        queue[0] = i
+        seen[i] = 1
+        let ref_x = dirs[i * 3]
+        let ref_y = dirs[i * 3 + 1]
+        let ref_lbl = seg.labels[i]
+
+        while head < tail {
+            let p = queue[head]
+            head += 1
+            group.push(p)
+            let x = p % w
+            let y = p / w
+            if x > 0 {
+                let nb = p - 1
+                if seg.labels[nb] == ref_lbl
+                    && seen[nb] == 0
+                    && std.f64.abs(dirs[nb * 3] - ref_x) < DIRECTION_EPSILON
+                    && std.f64.abs(dirs[nb * 3 + 1] - ref_y) < DIRECTION_EPSILON
+                {
+                    seen[nb] = 1
+                    queue[tail] = nb
+                    tail += 1
+                }
+            }
+            if x + 1 < w {
+                let nb = p + 1
+                if seg.labels[nb] == ref_lbl
+                    && seen[nb] == 0
+                    && std.f64.abs(dirs[nb * 3] - ref_x) < DIRECTION_EPSILON
+                    && std.f64.abs(dirs[nb * 3 + 1] - ref_y) < DIRECTION_EPSILON
+                {
+                    seen[nb] = 1
+                    queue[tail] = nb
+                    tail += 1
+                }
+            }
+            if y > 0 {
+                let nb = p - w
+                if seg.labels[nb] == ref_lbl
+                    && seen[nb] == 0
+                    && std.f64.abs(dirs[nb * 3] - ref_x) < DIRECTION_EPSILON
+                    && std.f64.abs(dirs[nb * 3 + 1] - ref_y) < DIRECTION_EPSILON
+                {
+                    seen[nb] = 1
+                    queue[tail] = nb
+                    tail += 1
+                }
+            }
+            if y + 1 < h {
+                let nb = p + w
+                if seg.labels[nb] == ref_lbl
+                    && seen[nb] == 0
+                    && std.f64.abs(dirs[nb * 3] - ref_x) < DIRECTION_EPSILON
+                    && std.f64.abs(dirs[nb * 3 + 1] - ref_y) < DIRECTION_EPSILON
+                {
+                    seen[nb] = 1
+                    queue[tail] = nb
+                    tail += 1
+                }
+            }
+        }
+
+        if group.len() <= SPECKLE_MAX_PIXELS {
+            let found = false
+            let donor: u64 = 0
+            for gi in 0u64..group.len() {
+                if found { break }
+                let p = group[gi]
+                let x = p % w
+                let y = p / w
+                if x > 0 {
+                    let nb = p - 1
+                    if seg.labels[nb] == ref_lbl && !in_u64_list(group.view_of(), nb) {
+                        donor = nb
+                        found = true
+                    }
+                }
+                if !found && x + 1 < w {
+                    let nb = p + 1
+                    if seg.labels[nb] == ref_lbl && !in_u64_list(group.view_of(), nb) {
+                        donor = nb
+                        found = true
+                    }
+                }
+                if !found && y > 0 {
+                    let nb = p - w
+                    if seg.labels[nb] == ref_lbl && !in_u64_list(group.view_of(), nb) {
+                        donor = nb
+                        found = true
+                    }
+                }
+                if !found && y + 1 < h {
+                    let nb = p + w
+                    if seg.labels[nb] == ref_lbl && !in_u64_list(group.view_of(), nb) {
+                        donor = nb
+                        found = true
+                    }
+                }
+            }
+            if found {
+                let dx = dirs[donor * 3]
+                let dy = dirs[donor * 3 + 1]
+                let dz = dirs[donor * 3 + 2]
+                for gi in 0u64..group.len() {
+                    let p = group[gi]
+                    dirs[p * 3] = dx
+                    dirs[p * 3 + 1] = dy
+                    dirs[p * 3 + 2] = dz
+                }
+            }
+        }
+    }
+
+    // 7. Straight architecture exterior edge alignment
+    if is_arch && scale > 0.0 {
+        align_straight_architecture_edges(mut dirs, seg.fg.view_of(), w, h, sprite_scale, scale)
+    }
+
+    // 8. Encode RGBA normal map
+    let out = Vec.filled<u8>(n * 4, 0)
+    let gain = options.normal_strength / PERCENT
+    let y_sign = if options.invert_y { -1.0 } else { 1.0 }
+    for i in 0u64..n {
+        let at = i * 4
+        let vx = if seg.fg[i] != 0 { dirs[i * 3] * gain } else { 0.0 }
+        let vy = if seg.fg[i] != 0 { dirs[i * 3 + 1] * gain } else { 0.0 }
+        let vz = if seg.fg[i] != 0 { dirs[i * 3 + 2] } else { 1.0 }
+        let len = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+        let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
+        out[at] = clamp_u8((vx * inv + 1.0) * NORMAL_CHANNEL_SCALE)
+        out[at + 1] = clamp_u8(((vy * inv) * y_sign + 1.0) * NORMAL_CHANNEL_SCALE)
+        out[at + 2] = clamp_u8((vz * inv + 1.0) * NORMAL_CHANNEL_SCALE)
+        out[at + 3] = albedo.data[at + 3]
+    }
+
+    NormalGeometry {
+        normal_map: PixelBuffer { width: albedo.width, height: albedo.height, data: out }
+        directions: dirs
+        continuous_directions
+        height_field: field
+        silhouette_distance: dist
+        thin_outline: thin
+        light_signal: light_sig
+        painted_light: painted
+    }
+}
+
+/// Convenience one-shot normal-map generator.
+pub fn generate_normal_map(
+    albedo: PixelBuffer,
+    options: NormalOptions,
+) -> PixelBuffer fails { LighterError } {
+    let geom = generate_normal_geometry(albedo, options)?
+    geom.normal_map
+}

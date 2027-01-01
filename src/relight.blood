@@ -1,0 +1,251 @@
+namespace lighter
+
+const MIN_LIGHT_DISTANCE: f64 = 0.000001
+const DELIGHT_ELEVATION_DEG: f64 = 45.0
+const DELIGHT_AMBIENT: f64 = 0.15
+const RELIGHT_DEG_TO_RAD: f64 = 0.017453292519943295
+
+/// Predecoded linear colors, unit normals, alpha, and optional light mask for fast relighting.
+pub struct PreparedLighting {
+    pub width: u32
+    pub height: u32
+    pub colors: Vec<f64>
+    pub directions: Vec<f64>
+    pub alpha: Vec<u8>
+    pub mask: Option<Vec<f64>>
+    pub encoder: SrgbEncoder
+}
+
+/// Decode invariant albedo, normal, and light-mask data once for repeated relighting frames.
+pub fn prepare_lighting(
+    albedo: PixelBuffer,
+    normals: Option<PixelBuffer>,
+    light_mask: Option<PixelBuffer>,
+) -> PreparedLighting fails { LighterError } {
+    albedo.validate()?
+    let w = albedo.width
+    let h = albedo.height
+    let count = albedo.pixel_count()
+
+    if normals is .Some(n_buf) {
+        n_buf.validate()?
+        if n_buf.width != w || n_buf.height != h {
+            fail LighterError { msg: "Normal map dimensions must match the sprite" }
+        }
+    }
+    if light_mask is .Some(m_buf) {
+        m_buf.validate()?
+        if m_buf.width != w || m_buf.height != h {
+            fail LighterError { msg: "Light mask dimensions must match the sprite" }
+        }
+    }
+
+    let lut = srgb_linear_lut()
+    let colors = Vec.filled<f64>(count * 3, 0.0)
+    let directions = Vec.filled<f64>(count * 3, 0.0)
+    let alpha = Vec.filled<u8>(count, 0)
+    let has_mask = light_mask.is_some()
+    let mask_vec = if has_mask { Vec.filled<f64>(count, 1.0) } else { [] }
+
+    for i in 0u64..count {
+        let at = i * 4
+        let v = i * 3
+        alpha[i] = albedo.data[at + 3]
+        colors[v] = lut[albedo.data[at].to_u64()]
+        colors[v + 1] = lut[albedo.data[at + 1].to_u64()]
+        colors[v + 2] = lut[albedo.data[at + 2].to_u64()]
+
+        if light_mask is .Some(m_buf) {
+            let cov = m_buf.data[at + 3].to_f64() / 255.0
+            let ml = pixel_luminance(m_buf.data.view_of(), at)
+            mask_vec[i] = 1.0 - cov * (1.0 - ml)
+        }
+
+        let valid = match normals {
+            .Some(n_buf) => n_buf.data[at + 3] > 0
+            .None => false
+        }
+        let nx = 0.0
+        let ny = 0.0
+        let nz = 1.0
+        if valid {
+            if normals is .Some(n_buf) {
+                nx = (n_buf.data[at].to_f64() / 255.0) * 2.0 - 1.0
+                ny = (n_buf.data[at + 1].to_f64() / 255.0) * 2.0 - 1.0
+                nz = (n_buf.data[at + 2].to_f64() / 255.0) * 2.0 - 1.0
+            }
+        }
+        let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
+        directions[v] = nx * inv
+        directions[v + 1] = ny * inv
+        directions[v + 2] = nz * inv
+    }
+
+    let mask_opt: Option<Vec<f64>> = if has_mask { .Some(move mask_vec) } else { .None }
+    PreparedLighting {
+        width: w
+        height: h
+        colors
+        directions
+        alpha
+        mask: mask_opt
+        encoder: srgb_encoder()
+    }
+}
+
+priv fn delight_gain_at(
+    dirs: [f64],
+    v: u64,
+    strength: f64,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+) -> f64 {
+    let dot = dirs[v] * lx + dirs[v + 1] * ly + dirs[v + 2] * lz
+    let facing = if dot > 0.0 { dot } else { 0.0 }
+    1.0 + strength * (1.0 / (DELIGHT_AMBIENT + (1.0 - DELIGHT_AMBIENT) * facing) - 1.0)
+}
+
+/// Render linear Lambert point lighting onto a prepared sprite buffer.
+pub fn render_prepared_lighting(
+    source: PreparedLighting,
+    options: LightOptions,
+) -> PixelBuffer {
+    let w = source.width.to_u64()
+    let h = source.height.to_u64()
+    let count = w * h
+
+    let height_v = clamp_f64(options.height, MIN_LIGHT_DISTANCE, 600.0)
+    let power = clamp_f64(options.brightness, 0.0, 500.0) / 100.0
+    let ambient = clamp_f64(options.ambient, 0.0, 100.0) / 100.0
+    let mask_strength = clamp_f64(options.mask_strength, 0.0, 100.0) / 100.0
+    let falloff = if options.falloff_radius > MIN_LIGHT_DISTANCE {
+        options.falloff_radius
+    } else {
+        32.0
+    }
+    let inv_falloff_sq = 1.0 / (falloff * falloff)
+
+    let lr = srgb_byte_to_linear(options.color_r)
+    let lg = srgb_byte_to_linear(options.color_g)
+    let lb = srgb_byte_to_linear(options.color_b)
+    let y_sign = if options.invert_y { -1.0 } else { 1.0 }
+
+    let d_strength = if options.has_delight {
+        clamp_f64(options.delight_influence, 0.0, 100.0) / 100.0
+    } else {
+        0.0
+    }
+    let do_delight = d_strength > 0.0
+    let d_az = options.delight_angle * RELIGHT_DEG_TO_RAD
+    let d_el = DELIGHT_ELEVATION_DEG * RELIGHT_DEG_TO_RAD
+    let dlx = std.f64.cos(d_az) * std.f64.cos(d_el)
+    let dly = std.f64.sin(d_az) * std.f64.cos(d_el) * y_sign
+    let dlz = std.f64.sin(d_el)
+
+    let out = Vec.filled<u8>(count * 4, 0)
+    let h_sq = height_v * height_v
+    let dirs = source.directions.view_of()
+    let cols = source.colors.view_of()
+    let alphas = source.alpha.view_of()
+    let use_mask = source.mask.is_some() && mask_strength > 0.0
+
+    for py_i in 0u64..h {
+        let dy = py_i.to_f64() - options.y
+        let dy_signed = dy * y_sign
+        let dy_sq_plus_h_sq = dy * dy + h_sq
+        let row_base = py_i * w
+        for px_i in 0u64..w {
+            let i = row_base + px_i
+            let a = alphas[i]
+            let at = i * 4
+            out[at + 3] = a
+            if a == 0 {
+                continue
+            }
+            let v = i * 3
+            let dx = options.x - px_i.to_f64()
+            let dist_sq = dx * dx + dy_sq_plus_h_sq
+            let inv_dist = 1.0 / std.f64.sqrt(dist_sq)
+            let dot = (dirs[v] * dx + dirs[v + 1] * dy_signed + dirs[v + 2] * height_v) * inv_dist
+            let diffuse = if dot > 0.0 { dot } else { 0.0 }
+
+            let reception = if use_mask {
+                match source.mask {
+                    .Some(m) => 1.0 - mask_strength * (1.0 - m[i])
+                    .None => 1.0
+                }
+            } else {
+                1.0
+            }
+            let direct = (power * diffuse * reception) / (1.0 + dist_sq * inv_falloff_sq)
+            let gain = if do_delight {
+                delight_gain_at(dirs, v, d_strength, dlx, dly, dlz)
+            } else {
+                1.0
+            }
+
+            let cr = cols[v] * gain * (ambient + direct * lr)
+            let cg = cols[v + 1] * gain * (ambient + direct * lg)
+            let cb = cols[v + 2] * gain * (ambient + direct * lb)
+            out[at] = source.encoder.encode(cr)
+            out[at + 1] = source.encoder.encode(cg)
+            out[at + 2] = source.encoder.encode(cb)
+        }
+    }
+
+    PixelBuffer { width: source.width, height: source.height, data: out }
+}
+
+/// Divide out a painted directional light from a prepared sprite, returning flat-lit albedo.
+pub fn remove_painted_light(
+    source: PreparedLighting,
+    delight: Delight,
+    invert_y: bool,
+) -> PixelBuffer {
+    let count = source.width.to_u64() * source.height.to_u64()
+    let strength = clamp_f64(delight.influence, 0.0, 100.0) / 100.0
+    let y_sign = if invert_y { -1.0 } else { 1.0 }
+    let az = delight.angle * RELIGHT_DEG_TO_RAD
+    let el = DELIGHT_ELEVATION_DEG * RELIGHT_DEG_TO_RAD
+    let lx = std.f64.cos(az) * std.f64.cos(el)
+    let ly = std.f64.sin(az) * std.f64.cos(el) * y_sign
+    let lz = std.f64.sin(el)
+
+    let out = Vec.filled<u8>(count * 4, 0)
+    let dirs = source.directions.view_of()
+    let cols = source.colors.view_of()
+    let alphas = source.alpha.view_of()
+
+    for i in 0u64..count {
+        let at = i * 4
+        let v = i * 3
+        let a = alphas[i]
+        out[at + 3] = a
+        if a == 0 {
+            continue
+        }
+        let gain = if strength > 0.0 {
+            delight_gain_at(dirs, v, strength, lx, ly, lz)
+        } else {
+            1.0
+        }
+        out[at] = source.encoder.encode(cols[v] * gain)
+        out[at + 1] = source.encoder.encode(cols[v + 1] * gain)
+        out[at + 2] = source.encoder.encode(cols[v + 2] * gain)
+    }
+
+    PixelBuffer { width: source.width, height: source.height, data: out }
+}
+
+/// Convenience one-shot relighting render.
+pub fn render_lighting(
+    albedo: PixelBuffer,
+    normals: Option<PixelBuffer>,
+    options: LightOptions,
+    light_mask: Option<PixelBuffer>,
+) -> PixelBuffer fails { LighterError } {
+    let prep = prepare_lighting(albedo, normals, light_mask)?
+    render_prepared_lighting(prep, options)
+}

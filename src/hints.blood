@@ -1,0 +1,140 @@
+namespace lighter
+
+const INV_SQRT2: f64 = 0.7071067811865476
+const HINT_DEG_TO_RAD: f64 = 0.017453292519943295
+
+/// Apply Moonfell Pixel Art Lighter v3.6.1 normal surface hints in-place on an RGBA normal map.
+pub fn apply_normal_hints(
+    mut normal: PixelBuffer,
+    groups: [NormalHintGroup],
+    normal_strength: f64,
+    invert_y: bool,
+) fails { LighterError } {
+    normal.validate()?
+    let n = normal.pixel_count()
+    let gain = clamp_f64(normal_strength, 0.0, 300.0) / 100.0
+    let y_sign = if invert_y { -1.0 } else { 1.0 }
+
+    for gi in 0u64..groups.len() {
+        let dir = groups[gi].direction
+        if dir is .None {
+            continue
+        }
+        let plen = groups[gi].pixels.len()
+        if plen == 0 {
+            continue
+        }
+
+        if dir is .Existing {
+            let delta = (groups[gi].tilt - groups[gi].base_tilt) * HINT_DEG_TO_RAD
+            for pi in 0u64..plen {
+                let p = groups[gi].pixels[pi].to_u64()
+                if p >= n { continue }
+                let at = p * 4
+                if normal.data[at + 3] == 0 { continue }
+                let vx = (normal.data[at].to_f64() / 255.0) * 2.0 - 1.0
+                let vy = ((normal.data[at + 1].to_f64() / 255.0) * 2.0 - 1.0) * y_sign
+                let vz = (normal.data[at + 2].to_f64() / 255.0) * 2.0 - 1.0
+                let len = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+                let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
+                let angle = std.f64.atan2(vy, vx)
+                let cur_tilt = std.f64.acos(clamp_f64(vz * inv, -1.0, 1.0))
+                let tilt = clamp_f64(cur_tilt + delta, 0.0, std.f64.HALF_PI)
+                let nx = std.f64.cos(angle) * std.f64.sin(tilt)
+                let ny = std.f64.sin(angle) * std.f64.sin(tilt)
+                let nz = std.f64.cos(tilt)
+                normal.data[at] = clamp_u8((nx + 1.0) * 127.5)
+                normal.data[at + 1] = clamp_u8((ny * y_sign + 1.0) * 127.5)
+                normal.data[at + 2] = clamp_u8((nz + 1.0) * 127.5)
+            }
+            continue
+        }
+
+        let sx = 0.0
+        let sy = 0.0
+        let sz = 0.0
+        if dir is .Auto || dir is .Facet {
+            if groups[gi].has_average {
+                let angle = std.f64.atan2(groups[gi].avg_y, groups[gi].avg_x)
+                let tilt = groups[gi].tilt * HINT_DEG_TO_RAD
+                sx = std.f64.cos(angle) * std.f64.sin(tilt)
+                sy = std.f64.sin(angle) * std.f64.sin(tilt)
+                sz = std.f64.cos(tilt)
+            } else {
+                for pi in 0u64..plen {
+                    let p = groups[gi].pixels[pi].to_u64()
+                    if p >= n { continue }
+                    let at = p * 4
+                    if normal.data[at + 3] == 0 { continue }
+                    sx += (normal.data[at].to_f64() / 255.0) * 2.0 - 1.0
+                    sy += ((normal.data[at + 1].to_f64() / 255.0) * 2.0 - 1.0) * y_sign
+                    sz += (normal.data[at + 2].to_f64() / 255.0) * 2.0 - 1.0
+                }
+            }
+        } else {
+            let tilt = if dir is .Front { 0.0 } else { groups[gi].tilt * HINT_DEG_TO_RAD }
+            let s = std.f64.sin(tilt) * gain
+            sz = std.f64.cos(tilt)
+            match dir {
+                .Front => { sx = 0.0; sy = 0.0; sz = 1.0 }
+                .Up => { sy = s }
+                .Down => { sy = -s }
+                .Left => { sx = -s }
+                .Right => { sx = s }
+                .UpLeft => { sx = -s * INV_SQRT2; sy = s * INV_SQRT2 }
+                .UpRight => { sx = s * INV_SQRT2; sy = s * INV_SQRT2 }
+                .DownLeft => { sx = -s * INV_SQRT2; sy = -s * INV_SQRT2 }
+                .DownRight => { sx = s * INV_SQRT2; sy = -s * INV_SQRT2 }
+                _ => {}
+            }
+        }
+
+        let len = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+        let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
+        let rx = clamp_u8((sx * inv + 1.0) * 127.5)
+        let ry = clamp_u8(((sy * inv) * y_sign + 1.0) * 127.5)
+        let rz = clamp_u8((sz * inv + 1.0) * 127.5)
+
+        for pi in 0u64..plen {
+            let p = groups[gi].pixels[pi].to_u64()
+            if p >= n { continue }
+            let at = p * 4
+            if normal.data[at + 3] == 0 { continue }
+            normal.data[at] = rx
+            normal.data[at + 1] = ry
+            normal.data[at + 2] = rz
+        }
+    }
+}
+
+/// Apply Moonfell Pixel Art Lighter v3.6.1 light-mask hints in-place on an RGBA mask.
+pub fn apply_mask_hints(
+    mut mask: PixelBuffer,
+    groups: [MaskHintGroup],
+) fails { LighterError } {
+    mask.validate()?
+    let n = mask.pixel_count()
+
+    for gi in 0u64..groups.len() {
+        let g_bright = groups[gi].brightness
+        let g_rel = groups[gi].relative
+        let fixed_v = clamp_u8((255.0 * g_bright) / 100.0)
+        for pi in 0u64..groups[gi].pixels.len() {
+            let p = groups[gi].pixels[pi].to_u64()
+            if p >= n { continue }
+            let at = p * 4
+            if mask.data[at + 3] == 0 { continue }
+            let v = if g_rel {
+                let orig = RED_LUMINANCE * mask.data[at].to_f64()
+                    + GREEN_LUMINANCE * mask.data[at + 1].to_f64()
+                    + BLUE_LUMINANCE * mask.data[at + 2].to_f64()
+                clamp_u8(orig + (255.0 * g_bright) / 100.0)
+            } else {
+                fixed_v
+            }
+            mask.data[at] = v
+            mask.data[at + 1] = v
+            mask.data[at + 2] = v
+        }
+    }
+}
