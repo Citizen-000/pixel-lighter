@@ -571,3 +571,48 @@ test "cached wasm prepared lighting matches one-shot relight and delight" {
     assert(lighter.web.pl_prep_free(h) == 1)
     assert(lighter.web.pl_prep_free(h) == 0)
 }
+
+test "emissive mask and hints preserve glowing pixels untouched by shadow or delighting" {
+    // Pixel 0: glowing orange flame (255, 200, 90); Pixel 1: matte stone (110, 108, 104)
+    let a_bytes: Vec<u8> = []
+    push_rgba(mut a_bytes, 255, 200, 90, 255)
+    push_rgba(mut a_bytes, 110, 108, 104, 255)
+    let n_bytes: Vec<u8> = []
+    push_rgba(mut n_bytes, 128, 128, 255, 255)
+    push_rgba(mut n_bytes, 128, 128, 255, 255)
+
+    let albedo = make_img(2, move a_bytes)
+    let normal = make_img(2, move n_bytes)
+
+    // Auto-detect catches glowing flame (pixel 0) and skips matte stone (pixel 1)
+    let em = generate_emissive_mask(albedo, default_emissive_options()) catch { _ => { assert(false); return } }
+    assert(em.data[0] == 255)
+    assert(em.data[4] == 0)
+
+    // In pitch black (ambient=0, brightness=0), glowing pixel stays exact original RGB while stone goes black!
+    let dark_opts = LightOptions { x: 0.0, y: 0.0, height: 10.0, brightness: 0.0, ambient: 0.0, emissive_strength: 100.0 }
+    let lit = render_lighting_full(albedo, .Some(normal.clone()), dark_opts, .None, .Some(em.clone())) catch { _ => { assert(false); return } }
+    assert(lit.data[0] == 255 && lit.data[1] == 200 && lit.data[2] == 90 && lit.data[3] == 255)
+    assert(lit.data[4] == 0 && lit.data[5] == 0 && lit.data[6] == 0 && lit.data[7] == 255)
+
+    // Delight also leaves emissive pixel untouched
+    let prep = prepare_lighting_full(albedo, .Some(normal.clone()), .None, .Some(em.clone())) catch { _ => { assert(false); return } }
+    let delit = remove_painted_light(prep, Delight { angle: 135.0, influence: 100.0 }, false)
+    assert(delit.data[0] == 255 && delit.data[1] == 200 && delit.data[2] == 90)
+
+    // Manual EmissiveHintGroup can mark pixel 1 as glow (100%) and clear pixel 0 (0%)
+    let groups: Vec<EmissiveHintGroup> = []
+    let p_mark: Vec<u32> = []
+    p_mark.push(1)
+    groups.push(EmissiveHintGroup { id: 1, strength: 100.0, pixels: move p_mark })
+    let p_clear: Vec<u32> = []
+    p_clear.push(0)
+    groups.push(EmissiveHintGroup { id: 2, strength: 0.0, pixels: move p_clear })
+    apply_emissive_hints(mut em, groups.view_of()) catch { _ => { assert(false); return } }
+    assert(em.data[0] == 0)
+    assert(em.data[4] == 255)
+
+    let lit2 = render_lighting_full(albedo, .Some(normal), dark_opts, .None, .Some(em)) catch { _ => { assert(false); return } }
+    assert(lit2.data[0] == 0 && lit2.data[1] == 0 && lit2.data[2] == 0)
+    assert(lit2.data[4] == 110 && lit2.data[5] == 108 && lit2.data[6] == 104)
+}

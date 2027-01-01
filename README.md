@@ -115,9 +115,10 @@ No Python, Node, or daemon required — point any MCP client straight at the nat
 | `lighter_estimate` | Detect baked painted-light direction (`angle` in degrees, `0=right, 90=up`) and confidence `fit` |
 | `lighter_normal` | Generate faceted pixel-art normal map PNG (`object`, `character`, `architecture`, `terrain`, OpenGL `+Y` default or `invert_y`, optional `hints_path` / inline `hints_json`, optional inline PNG) |
 | `lighter_mask` | Generate grayscale light-reception mask PNG with enclosed cavity darkening & optional hints |
-| `lighter_delight` | Divide out baked directional lighting into flat-lit albedo PNG |
-| `lighter_relight` | Point-light preview PNG (`lx`/`ly`/`lz`, `color_hex`, `brightness`, `ambient`, `falloff`, `mask_path`, `delight_auto`, returns inline PNG by default) |
-| `lighter_pack` | One-shot pack writing `_normal.png`, `_mask.png`, `_delit.png`, `_preview.png`, `_meta.json` + inline preview PNG |
+| `lighter_emissive` | Generate grayscale self-lit glow ("leave alone") emissive mask PNG from auto-detected flames/eyes/runes and/or `emissive_groups` hints |
+| `lighter_delight` | Divide out baked directional lighting into flat-lit albedo PNG (with optional `emissive_path` / `auto_emissive`) |
+| `lighter_relight` | Point-light preview PNG (`lx`/`ly`/`lz`, `color_hex`, `brightness`, `ambient`, `falloff`, `mask_path`, `emissive_path`, `auto_emissive`, `delight_auto`, returns inline PNG by default) |
+| `lighter_pack` | One-shot pack writing `_normal.png`, `_mask.png`, optional `_emissive.png`, `_delit.png`, `_preview.png`, `_meta.json` + inline preview PNG |
 
 ---
 
@@ -128,14 +129,15 @@ No Python, Node, or daemon required — point any MCP client straight at the nat
 ./bin/lighter ui
 ./bin/lighter examples/lantern_knight.png --preset character
 
-# One-shot pack: writes _normal.png, _mask.png, _delit.png, _preview.png, _meta.json
-./bin/lighter pack examples/lantern_knight.png --out-dir out --preset character
+# One-shot pack: writes _normal.png, _mask.png, _emissive.png, _delit.png, _preview.png, _meta.json
+./bin/lighter pack examples/lantern_knight.png --out-dir out --preset character --auto-emissive
 
 # Individual passes
 ./bin/lighter normal   examples/watchtower.png -o out/tower_normal.png --preset architecture
 ./bin/lighter mask     examples/watchtower.png -o out/tower_mask.png --floor 20 --cavity 35
-./bin/lighter delight  examples/lantern_knight.png -o out/knight_delit.png --angle auto
-./bin/lighter relight  examples/lantern_knight.png -o out/knight_lit.png --normal out/knight_normal.png --color ffb85c
+./bin/lighter emissive examples/lantern_knight.png -o out/knight_emissive.png --hints sprite_hints.json
+./bin/lighter delight  examples/lantern_knight.png -o out/knight_delit.png --angle auto --auto-emissive
+./bin/lighter relight  examples/lantern_knight.png -o out/knight_lit.png --normal out/knight_normal.png --auto-emissive --color ffb85c
 ./bin/lighter estimate examples/watchtower.png
 ./bin/lighter bench    examples/lantern_knight.png --preset character --iters 20
 
@@ -159,7 +161,7 @@ Requires **[Blood `v0.0.30`](https://github.com/anomalyco/blood/releases)** and 
 sh build.sh
 ```
 
-Both scripts run `blood check --all-errors`, `blood test` (`16/16` tests including a 100,001-sample exact sRGB encoder verification, cached WASM handle parity, and in-memory `MemFs` MCP protocol tests), `blood lint` (`0` findings), compile the native binaries (`bin/PixelLighter.exe` GUI desktop studio + `bin/lighter.exe` CLI & MCP), and compile `web/lighter.wasm`.
+Both scripts run `blood check --all-errors`, `blood test` (`17/17` tests including a 100,001-sample exact sRGB encoder verification, emissive glow preservation & hints, cached WASM handle parity, and in-memory `MemFs` MCP protocol tests), `blood lint` (`0` findings), compile the native binaries (`bin/PixelLighter.exe` GUI desktop studio + `bin/lighter.exe` CLI & MCP), and compile `web/lighter.wasm`.
 
 ---
 
@@ -173,7 +175,8 @@ Both scripts run `blood check --all-errors`, `blood test` (`16/16` tests includi
 | `src/estimate.blood` | Chamfer contour painted-light estimator (4-block holdout) & local shading signal |
 | `src/normal.blood` | Height field, smoothing, facet quantization, outline merge, straight-wall alignment |
 | `src/mask.blood` | Brightness + enclosed cavity light-mask generator |
-| `src/hints.blood` | Moonfell v3.6.1 normal & light-mask region overrides (`hints.json`) |
+| `src/emissive.blood` | Auto-glow ("this glows, leave it alone") emissive mask generator |
+| `src/hints.blood` | Normal, light-mask, and emissive glow region overrides (`hints.json`) |
 | `src/relight.blood` | Linear Lambert point lighting & directional delighting |
 | `src/io.blood` | Shared PNG/image load/save, preset/hex parsing, and `HintSet` JSON I/O |
 | `src/desktop.blood` | Pure-Blood native GPU desktop studio (`pkg/ui` — D3D12 / Metal / Vulkan) |

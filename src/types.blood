@@ -128,6 +128,23 @@ pub fn default_mask_options() -> MaskOptions {
     MaskOptions {}
 }
 
+/// Options for automatic self-lit glow (emissive) mask detection.
+@derive(Copy, std.Json)
+pub struct EmissiveOptions {
+    /// 0..100: detection strictness (50 = balanced default catching flames/eyes/runes without stone highlights).
+    pub threshold: f64 = 50.0
+    /// 0..100: soft 1-pixel halo falloff weight on bright saturated neighbors around core emitters.
+    pub halo: f64 = 50.0
+    pub hide_bg: bool = false
+    pub bg_r: u8 = 0
+    pub bg_g: u8 = 0
+    pub bg_b: u8 = 0
+}
+
+pub fn default_emissive_options() -> EmissiveOptions {
+    EmissiveOptions {}
+}
+
 /// Estimated directional light already painted into a 2D sprite.
 @derive(Copy, std.Json)
 pub struct PaintedLightEstimate {
@@ -163,6 +180,8 @@ pub struct LightOptions {
     pub has_delight: bool = false
     pub delight_angle: f64 = 135.0
     pub delight_influence: f64 = 0.0
+    /// 0..100: how strongly emissive mask pixels stay self-lit ("leave alone" glow preservation).
+    pub emissive_strength: f64 = 100.0
 }
 
 pub fn default_light_options(width: u32, height: u32) -> LightOptions {
@@ -218,13 +237,24 @@ pub struct MaskHintGroup {
     pub pixels: Vec<u32> = []
 }
 
-/// Persisted hint edits (`hints.json`) shared identically between CLI and browser UI.
+/// One JSON-serializable emissive ("this glows, leave it alone") override region.
+@derive(std.Json)
+pub struct EmissiveHintGroup {
+    pub id: u32 = 1
+    /// 0..100: 100 = fully self-lit glow (untouched by light/shadow), 0 = explicitly exclude/unmark glow.
+    pub strength: f64 = 100.0
+    /// Flat pixel indices (y * width + x) belonging to this glow group.
+    pub pixels: Vec<u32> = []
+}
+
+/// Persisted hint edits (`hints.json`) shared identically between CLI, MCP, and browser UI.
 @derive(std.Json)
 pub struct HintSet {
     pub width: u32 = 0
     pub height: u32 = 0
     pub normal_groups: Vec<NormalHintGroup> = []
     pub mask_groups: Vec<MaskHintGroup> = []
+    pub emissive_groups: Vec<EmissiveHintGroup> = []
 }
 
 /// Rich intermediate geometry produced by normal-map generation.

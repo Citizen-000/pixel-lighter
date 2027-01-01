@@ -138,3 +138,26 @@ pub fn apply_mask_hints(
         }
     }
 }
+
+/// Apply emissive ("this glows, leave it alone") hint overrides in-place on an RGBA emissive mask.
+/// Strength 100 = fully self-lit glow (255), 0 = explicitly clear/exclude glow (0).
+pub fn apply_emissive_hints(
+    mut emissive: PixelBuffer,
+    groups: [EmissiveHintGroup],
+) fails { LighterError } {
+    emissive.validate()?
+    let n = emissive.pixel_count()
+
+    for gi in 0u64..groups.len() {
+        let v = clamp_u8((255.0 * clamp_f64(groups[gi].strength, 0.0, 100.0)) / 100.0)
+        for pi in 0u64..groups[gi].pixels.len() {
+            let p = groups[gi].pixels[pi].to_u64()
+            if p >= n { continue }
+            let at = p * 4
+            if emissive.data[at + 3] == 0 { continue }
+            emissive.data[at] = v
+            emissive.data[at + 1] = v
+            emissive.data[at + 2] = v
+        }
+    }
+}

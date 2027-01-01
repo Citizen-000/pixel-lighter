@@ -360,11 +360,157 @@ pub fn pl_prep_delight(
     }
 }
 
-/// Free a cached `PreparedLighting` handle created by `pl_prep_create`.
+/// Free a cached `PreparedLighting` handle created by `pl_prep_create` or `pl_prep_create_ex`.
 @export("pl_prep_free")
 pub fn pl_prep_free(handle: u64) -> u32 {
     if handle == 0u64 {
         return 0
     }
     if std.hot.try_box_drop<lighter.PreparedLighting>(handle) { 1 } else { 0 }
+}
+
+/// Auto-detect glowing self-lit regions ("this glows, leave it alone") into a grayscale RGBA mask.
+/// `flags`: bit 0 = hide_bg.
+@export("pl_emissive")
+pub fn pl_emissive(
+    albedo: [u8],
+    width: u32,
+    height: u32,
+    threshold: f32,
+    halo: f32,
+    flags: u32,
+    bg_rgb: u32,
+    mut out: [u8],
+) -> u32 {
+    let buf = lighter.PixelBuffer { width, height, data: albedo.to_vec() }
+    let opts = lighter.EmissiveOptions {
+        threshold: threshold.to_f64()
+        halo: halo.to_f64()
+        hide_bg: (flags & 1) != 0
+        bg_r: ((bg_rgb >> 16) & 255).to_u8()
+        bg_g: ((bg_rgb >> 8) & 255).to_u8()
+        bg_b: (bg_rgb & 255).to_u8()
+    }
+    let res = lighter.generate_emissive_mask(buf, opts) catch { lighter.LighterError { .. } => return 0 }
+    copy_out(res.data.view_of(), mut out)
+}
+
+/// Apply JSON-encoded `emissive_groups` hints in-place on an RGBA emissive mask.
+@export("pl_apply_emissive_hints")
+pub fn pl_apply_emissive_hints(
+    mut emissive: [u8],
+    width: u32,
+    height: u32,
+    hints_json: [u8],
+) -> u32 {
+    if emissive.len() == 0 {
+        return 1
+    }
+    let txt = std.text.from_utf8_slice(hints_json) catch { std.Malformed { .. } => return 0 }
+    let hints = std.json.decode<lighter.HintSet>(txt) catch { std.json.Bad { .. } => return 0 }
+    if hints.emissive_groups.len() > 0 {
+        let e_buf = lighter.PixelBuffer { width, height, data: emissive.to_vec() }
+        lighter.apply_emissive_hints(mut e_buf, hints.emissive_groups.view_of()) catch {
+            lighter.LighterError { .. } => return 0
+        }
+        let _ = copy_out(e_buf.data.view_of(), mut emissive)
+    }
+    1
+}
+
+/// Predecode albedo, normal, light mask, and optional emissive glow mask into a cached handle.
+@export("pl_prep_create_ex")
+pub fn pl_prep_create_ex(
+    albedo: [u8],
+    normals: [u8],
+    mask: [u8],
+    emissive: [u8],
+    width: u32,
+    height: u32,
+    hide_bg: u32,
+    bg_rgb: u32,
+) -> u64 {
+    let a_vec = albedo.to_vec()
+    if hide_bg != 0 {
+        let br = ((bg_rgb >> 16) & 255).to_u8()
+        let bg = ((bg_rgb >> 8) & 255).to_u8()
+        let bb = (bg_rgb & 255).to_u8()
+        let count = a_vec.len() / 4
+        for i in 0u64..count {
+            let at = i * 4
+            if a_vec[at] == br && a_vec[at + 1] == bg && a_vec[at + 2] == bb {
+                a_vec[at + 3] = 0
+            }
+        }
+    }
+    let a_buf = lighter.PixelBuffer { width, height, data: a_vec }
+    let n_opt: Option<lighter.PixelBuffer> = if normals.len() > 0 {
+        .Some(lighter.PixelBuffer { width, height, data: normals.to_vec() })
+    } else {
+        .None
+    }
+    let m_opt: Option<lighter.PixelBuffer> = if mask.len() > 0 {
+        .Some(lighter.PixelBuffer { width, height, data: mask.to_vec() })
+    } else {
+        .None
+    }
+    let e_opt: Option<lighter.PixelBuffer> = if emissive.len() > 0 {
+        .Some(lighter.PixelBuffer { width, height, data: emissive.to_vec() })
+    } else {
+        .None
+    }
+    let prep = lighter.prepare_lighting_full(a_buf, n_opt, m_opt, e_opt) catch {
+        lighter.LighterError { .. } => return 0u64
+    }
+    match std.hot.try_box_new<lighter.PreparedLighting>(move prep) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+/// Render a relit frame from a cached handle with explicit emissive glow strength (0..100).
+@export("pl_prep_relight_ex")
+pub fn pl_prep_relight_ex(
+    handle: u64,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    brightness: f32,
+    ambient: f32,
+    mask_strength: f32,
+    falloff: f32,
+    color_rgb: u32,
+    flags: u32,
+    delight_angle: f32,
+    delight_influence: f32,
+    emissive_strength: f32,
+    mut out: [u8],
+) -> u32 {
+    if handle == 0u64 {
+        return 0
+    }
+    let opts = lighter.LightOptions {
+        x: lx.to_f64()
+        y: ly.to_f64()
+        height: lz.to_f64()
+        brightness: brightness.to_f64()
+        ambient: ambient.to_f64()
+        mask_strength: mask_strength.to_f64()
+        falloff_radius: falloff.to_f64()
+        color_r: ((color_rgb >> 16) & 255).to_u8()
+        color_g: ((color_rgb >> 8) & 255).to_u8()
+        color_b: (color_rgb & 255).to_u8()
+        invert_y: (flags & 1) != 0
+        has_delight: (flags & 2) != 0
+        delight_angle: delight_angle.to_f64()
+        delight_influence: delight_influence.to_f64()
+        emissive_strength: emissive_strength.to_f64()
+    }
+    let rendered = std.hot.try_with_box<lighter.PreparedLighting, lighter.PixelBuffer>(handle) { prep =>
+        lighter.render_prepared_lighting(prep, opts)
+    }
+    match move rendered {
+        .Some(res) => copy_out(res.data.view_of(), mut out)
+        .None => 0
+    }
 }

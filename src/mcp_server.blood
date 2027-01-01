@@ -60,11 +60,31 @@ pub struct MaskArgs {
 }
 
 @derive(std.Json, std.JsonSchema)
+pub struct EmissiveArgs {
+    pub input_path: str
+    pub output_path: str
+    /// 0..100 auto-detection strictness (default 50). Set >100 or pass auto_detect:false to start blank for pure hints.
+    pub threshold: f64 = 50.0
+    /// 0..100 soft 1-pixel halo falloff around core emitters (default 50).
+    pub halo: f64 = 50.0
+    /// Auto-detect bright glowing regions before applying hints (default true).
+    pub auto_detect: bool = true
+    pub bg_hex: str = ""
+    pub hints_path: str = ""
+    pub hints_json: str = ""
+    pub include_image: bool = false
+}
+
+@derive(std.Json, std.JsonSchema)
 pub struct DelightArgs {
     pub input_path: str
     pub output_path: str
     /// Optional existing normal map PNG; if omitted, generates one using `preset`.
     pub normal_path: str = ""
+    /// Optional emissive ("self-lit glow") mask PNG so glowing pixels are left untouched.
+    pub emissive_path: str = ""
+    /// Auto-detect glowing flames/eyes/runes and preserve them untouched (default false).
+    pub auto_emissive: bool = false
     pub preset: str = "object"
     /// Manual painted-light azimuth in degrees. Omit to auto-estimate.
     pub angle: Option<f64> = .None
@@ -82,6 +102,12 @@ pub struct RelightArgs {
     pub normal_path: str = ""
     /// Optional light-mask PNG.
     pub mask_path: str = ""
+    /// Optional emissive ("this glows, leave it alone") mask PNG.
+    pub emissive_path: str = ""
+    /// Auto-detect glowing flames/eyes/runes and preserve them untouched (default false).
+    pub auto_emissive: bool = false
+    /// 0..100 emissive glow preservation strength (default 100).
+    pub emissive_strength: f64 = 100.0
     pub preset: str = "object"
     /// Point light X in source pixels (default: 28% width).
     pub lx: Option<f64> = .None
@@ -125,6 +151,14 @@ pub struct PackArgs {
     pub mask_floor: f64 = 20.0
     pub mask_ceiling: f64 = 255.0
     pub mask_cavity: f64 = 35.0
+    /// Optional explicit emissive glow mask PNG.
+    pub emissive_path: str = ""
+    /// Auto-detect self-lit glowing regions and write _emissive.png (default false).
+    pub auto_emissive: bool = false
+    /// 0..100 auto-emissive strictness (default 50).
+    pub emissive_threshold: f64 = 50.0
+    /// 0..100 emissive preservation strength (default 100).
+    pub emissive_strength: f64 = 100.0
     pub lx: Option<f64> = .None
     pub ly: Option<f64> = .None
     pub lz: f64 = 25.0
@@ -135,7 +169,7 @@ pub struct PackArgs {
     pub bg_hex: str = ""
     pub hints_path: str = ""
     pub hints_json: str = ""
-    /// Which generated map to return inline as an MCP image: "lit" (default), "normal", "mask", "delit", or "none".
+    /// Which generated map to return inline as an MCP image: "lit" (default), "normal", "mask", "emissive", "delit", or "none".
     pub preview_image: str = "lit"
 }
 
@@ -173,6 +207,7 @@ priv struct PackOut {
     pub painted_light_fit: f64
     pub normal_path: str
     pub mask_path: str
+    pub emissive_path: str = ""
     pub delit_path: str
     pub preview_path: str
     pub meta_path: str
@@ -267,6 +302,29 @@ priv fn apply_optional_hints_mask(
         let h = lighter.io.decode_hints(hints_json)?
         lighter.apply_mask_hints(mut buf, h.mask_groups.view_of())?
     }
+}
+
+priv fn apply_optional_hints_emissive(
+    mut buf: lighter.PixelBuffer,
+    hints_path: str,
+    hints_json: str,
+) -> bool needs { std.sys.Fs } fails { lighter.LighterError } {
+    let applied = false
+    if !hints_path.is_empty() {
+        let h = lighter.io.load_hints(hints_path)?
+        if h.emissive_groups.len() > 0 {
+            lighter.apply_emissive_hints(mut buf, h.emissive_groups.view_of())?
+            applied = true
+        }
+    }
+    if !hints_json.is_empty() {
+        let h = lighter.io.decode_hints(hints_json)?
+        if h.emissive_groups.len() > 0 {
+            lighter.apply_emissive_hints(mut buf, h.emissive_groups.view_of())?
+            applied = true
+        }
+    }
+    applied
 }
 
 priv fn exec_estimate(args: EstimateArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails { lighter.LighterError } {
@@ -368,6 +426,49 @@ priv fn exec_mask(args: MaskArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails 
     make_tool_result(std.json.encode(report), img_opt)
 }
 
+priv fn exec_emissive(args: EmissiveArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails { lighter.LighterError } {
+    let albedo = lighter.io.load_image(args.input_path)?
+    let hide_bg = !args.bg_hex.is_empty()
+    let bg_r: u8 = 0
+    let bg_g: u8 = 0
+    let bg_b: u8 = 0
+    if hide_bg {
+        let (r, g, b) = lighter.io.parse_hex_rgb(args.bg_hex)?
+        bg_r = r
+        bg_g = g
+        bg_b = b
+    }
+    let emissive = if args.auto_detect {
+        lighter.generate_emissive_mask(
+            albedo,
+            lighter.EmissiveOptions {
+                threshold: args.threshold
+                halo: args.halo
+                hide_bg
+                bg_r
+                bg_g
+                bg_b
+            },
+        )?
+    } else {
+        lighter.blank_emissive_mask(albedo)?
+    }
+    let _ = apply_optional_hints_emissive(mut emissive, args.hints_path, args.hints_json)?
+    let png = lighter.io.save_png(args.output_path, emissive)?
+    let report = MapOut {
+        input_path: args.input_path.clone()
+        output_path: args.output_path.clone()
+        width: albedo.width
+        height: albedo.height
+        invert_y: false
+        detected_light: false
+        painted_light_angle: 0.0
+        painted_light_fit: 0.0
+    }
+    let img_opt: Option<Vec<u8>> = if args.include_image { .Some(move png) } else { .None }
+    make_tool_result(std.json.encode(report), img_opt)
+}
+
 priv fn exec_delight(args: DelightArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails { lighter.LighterError } {
     let albedo = lighter.io.load_image(args.input_path)?
     let preset = lighter.io.parse_preset(args.preset)?
@@ -384,6 +485,13 @@ priv fn exec_delight(args: DelightArgs) -> mcp.Tool.Result needs { std.sys.Fs } 
         }
         lighter.generate_normal_map(albedo, n_opts)?
     }
+    let em_opt: Option<lighter.PixelBuffer> = if !args.emissive_path.is_empty() {
+        .Some(lighter.io.load_image(args.emissive_path)?)
+    } else if args.auto_emissive {
+        .Some(lighter.generate_emissive_mask(albedo, lighter.default_emissive_options())?)
+    } else {
+        .None
+    }
     let est_opt = lighter.estimate_painted_light(albedo)
     let detected = est_opt.is_some()
     let est_angle = match est_opt { .Some(e) => e.angle, .None => 0.0 }
@@ -396,7 +504,7 @@ priv fn exec_delight(args: DelightArgs) -> mcp.Tool.Result needs { std.sys.Fs } 
         .Some(_) => args.influence
         .None => if detected { args.influence } else { 0.0 }
     }
-    let prep = lighter.prepare_lighting(albedo, .Some(normals), .None)?
+    let prep = lighter.prepare_lighting_full(albedo, .Some(normals), .None, em_opt)?
     let delit = lighter.remove_painted_light(
         prep,
         lighter.Delight { angle: use_angle, influence: use_inf },
@@ -438,6 +546,13 @@ priv fn exec_relight(args: RelightArgs) -> mcp.Tool.Result needs { std.sys.Fs } 
     } else {
         .None
     }
+    let em_opt: Option<lighter.PixelBuffer> = if !args.emissive_path.is_empty() {
+        .Some(lighter.io.load_image(args.emissive_path)?)
+    } else if args.auto_emissive {
+        .Some(lighter.generate_emissive_mask(albedo, lighter.default_emissive_options())?)
+    } else {
+        .None
+    }
     let (cr, cg, cb) = lighter.io.parse_hex_rgb(args.color_hex)?
     let est_opt = lighter.estimate_painted_light(albedo)
     let detected = est_opt.is_some()
@@ -474,8 +589,9 @@ priv fn exec_relight(args: RelightArgs) -> mcp.Tool.Result needs { std.sys.Fs } 
         has_delight
         delight_angle: d_angle
         delight_influence: if has_delight { args.delight_influence } else { 0.0 }
+        emissive_strength: args.emissive_strength
     }
-    let lit = lighter.render_lighting(albedo, .Some(normals), l_opts, mask_opt)?
+    let lit = lighter.render_lighting_full(albedo, .Some(normals), l_opts, mask_opt, em_opt)?
     let png = lighter.io.save_png(args.output_path, lit)?
     let report = MapOut {
         input_path: args.input_path.clone()
@@ -535,14 +651,42 @@ priv fn exec_pack(args: PackArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails 
     apply_optional_hints_normal(mut out_n, args.hints_path, args.hints_json, n_opts.normal_strength, n_opts.invert_y)?
     apply_optional_hints_mask(mut out_m, args.hints_path, args.hints_json)?
 
+    let has_em_in = !args.emissive_path.is_empty() || args.auto_emissive
+    let out_e = if !args.emissive_path.is_empty() {
+        lighter.io.load_image(args.emissive_path)?
+    } else if args.auto_emissive {
+        lighter.generate_emissive_mask(
+            albedo,
+            lighter.EmissiveOptions {
+                threshold: args.emissive_threshold
+                halo: 50.0
+                hide_bg: n_opts.hide_bg
+                bg_r: n_opts.bg_r
+                bg_g: n_opts.bg_g
+                bg_b: n_opts.bg_b
+            },
+        )?
+    } else {
+        lighter.blank_emissive_mask(albedo)?
+    }
+    let had_em_hints = apply_optional_hints_emissive(mut out_e, args.hints_path, args.hints_json)?
+    let use_emissive = has_em_in || had_em_hints
+    let emissive_p = if use_emissive { std.path.join(dir, "${base_stem}_emissive.png") } else { "" }
+
     let detected = geom.painted_light.is_some()
     let est_angle = match geom.painted_light { .Some(e) => e.angle, .None => 0.0 }
     let est_fit = match geom.painted_light { .Some(e) => e.fit, .None => 0.0 }
 
-    let prep = lighter.prepare_lighting(
+    let em_prep_opt: Option<lighter.PixelBuffer> = if use_emissive {
+        .Some(lighter.PixelBuffer { width: out_e.width, height: out_e.height, data: out_e.data.clone() })
+    } else {
+        .None
+    }
+    let prep = lighter.prepare_lighting_full(
         albedo,
         .Some(lighter.PixelBuffer { width: out_n.width, height: out_n.height, data: out_n.data.clone() }),
         .Some(lighter.PixelBuffer { width: out_m.width, height: out_m.height, data: out_m.data.clone() }),
+        em_prep_opt,
     )?
     let out_d = lighter.remove_painted_light(
         prep,
@@ -572,11 +716,13 @@ priv fn exec_pack(args: PackArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails 
         has_delight: detected
         delight_angle: est_angle
         delight_influence: if detected { 100.0 } else { 0.0 }
+        emissive_strength: args.emissive_strength
     }
     let out_prev = lighter.render_prepared_lighting(prep, preview_opts)
 
     let png_n = lighter.io.save_png(normal_p, out_n)?
     let png_m = lighter.io.save_png(mask_p, out_m)?
+    let png_e: Option<Vec<u8>> = if use_emissive { .Some(lighter.io.save_png(emissive_p, out_e)?) } else { .None }
     let png_d = lighter.io.save_png(delit_p, out_d)?
     let png_p = lighter.io.save_png(preview_p, out_prev)?
 
@@ -591,6 +737,7 @@ priv fn exec_pack(args: PackArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails 
         painted_light_fit: est_fit
         normal_path: normal_p
         mask_path: mask_p
+        emissive_path: emissive_p
         delit_path: delit_p
         preview_path: preview_p
         meta_path: meta_p.clone()
@@ -606,6 +753,7 @@ priv fn exec_pack(args: PackArgs) -> mcp.Tool.Result needs { std.sys.Fs } fails 
         "lit" | "preview" => .Some(move png_p)
         "normal" => .Some(move png_n)
         "mask" => .Some(move png_m)
+        "emissive" | "glow" => move png_e
         "delit" => .Some(move png_d)
         _ => .None
     }
@@ -641,6 +789,15 @@ pub fn build_catalog() -> mcp.Catalog fails { lighter.LighterError } {
         "lighter_mask",
         "Generate a grayscale pixel-art light-reception mask PNG with enclosed cavity darkening and optional Moonfell hints.",
         move s_mask,
+    ))
+
+    let s_em = mcp.Schema.from_value(EmissiveArgs.json_schema()) catch {
+        mcp.Error { message, .. } => fail lighter.LighterError { msg: message }
+    }
+    tools.push(mcp.Tool.new(
+        "lighter_emissive",
+        "Generate a grayscale emissive ('this glows, leave it alone') mask PNG from auto-detected flames/eyes/runes and/or emissive_groups hints so self-lit pixels are never darkened during relighting.",
+        move s_em,
     ))
 
     let s_del = mcp.Schema.from_value(DelightArgs.json_schema()) catch {
@@ -714,6 +871,14 @@ pub fn dispatch_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs 
                 std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for lighter_mask")
             }
             exec_mask(args) catch {
+                lighter.LighterError { msg } => mcp.Tool.Result.error(msg)
+            }
+        }
+        "lighter_emissive" => {
+            let args = call.decode<EmissiveArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for lighter_emissive")
+            }
+            exec_emissive(args) catch {
                 lighter.LighterError { msg } => mcp.Tool.Result.error(msg)
             }
         }

@@ -5,7 +5,7 @@ const DELIGHT_ELEVATION_DEG: f64 = 45.0
 const DELIGHT_AMBIENT: f64 = 0.15
 const RELIGHT_DEG_TO_RAD: f64 = 0.017453292519943295
 
-/// Predecoded linear colors, unit normals, alpha, and optional light mask for fast relighting.
+/// Predecoded linear colors, unit normals, alpha, optional light mask, and optional emissive mask.
 pub struct PreparedLighting {
     pub width: u32
     pub height: u32
@@ -13,6 +13,7 @@ pub struct PreparedLighting {
     pub directions: Vec<f64>
     pub alpha: Vec<u8>
     pub mask: Option<Vec<f64>>
+    pub emissive: Option<Vec<f64>>
     pub encoder: SrgbEncoder
 }
 
@@ -21,6 +22,16 @@ pub fn prepare_lighting(
     albedo: PixelBuffer,
     normals: Option<PixelBuffer>,
     light_mask: Option<PixelBuffer>,
+) -> PreparedLighting fails { LighterError } {
+    prepare_lighting_full(albedo, normals, light_mask, .None)?
+}
+
+/// Decode invariant albedo, normal, light-mask, and optional emissive ("self-lit glow") mask data.
+pub fn prepare_lighting_full(
+    albedo: PixelBuffer,
+    normals: Option<PixelBuffer>,
+    light_mask: Option<PixelBuffer>,
+    emissive_mask: Option<PixelBuffer>,
 ) -> PreparedLighting fails { LighterError } {
     albedo.validate()?
     let w = albedo.width
@@ -39,6 +50,12 @@ pub fn prepare_lighting(
             fail LighterError { msg: "Light mask dimensions must match the sprite" }
         }
     }
+    if emissive_mask is .Some(e_buf) {
+        e_buf.validate()?
+        if e_buf.width != w || e_buf.height != h {
+            fail LighterError { msg: "Emissive mask dimensions must match the sprite" }
+        }
+    }
 
     let lut = srgb_linear_lut()
     let colors = Vec.filled<f64>(count * 3, 0.0)
@@ -46,6 +63,8 @@ pub fn prepare_lighting(
     let alpha = Vec.filled<u8>(count, 0)
     let has_mask = light_mask.is_some()
     let mask_vec = if has_mask { Vec.filled<f64>(count, 1.0) } else { [] }
+    let has_emissive = emissive_mask.is_some()
+    let emissive_vec = if has_emissive { Vec.filled<f64>(count, 0.0) } else { [] }
 
     for i in 0u64..count {
         let at = i * 4
@@ -59,6 +78,11 @@ pub fn prepare_lighting(
             let cov = m_buf.data[at + 3].to_f64() / 255.0
             let ml = pixel_luminance(m_buf.data.view_of(), at)
             mask_vec[i] = 1.0 - cov * (1.0 - ml)
+        }
+        if emissive_mask is .Some(e_buf) {
+            let cov = e_buf.data[at + 3].to_f64() / 255.0
+            let el = pixel_luminance(e_buf.data.view_of(), at)
+            emissive_vec[i] = clamp_f64(cov * el, 0.0, 1.0)
         }
 
         let valid = match normals {
@@ -83,6 +107,7 @@ pub fn prepare_lighting(
     }
 
     let mask_opt: Option<Vec<f64>> = if has_mask { .Some(move mask_vec) } else { .None }
+    let em_opt: Option<Vec<f64>> = if has_emissive { .Some(move emissive_vec) } else { .None }
     PreparedLighting {
         width: w
         height: h
@@ -90,6 +115,7 @@ pub fn prepare_lighting(
         directions
         alpha
         mask: mask_opt
+        emissive: em_opt
         encoder: srgb_encoder()
     }
 }
@@ -150,6 +176,8 @@ pub fn render_prepared_lighting(
     let cols = source.colors.view_of()
     let alphas = source.alpha.view_of()
     let use_mask = source.mask.is_some() && mask_strength > 0.0
+    let em_scale = clamp_f64(options.emissive_strength, 0.0, 100.0) / 100.0
+    let use_emissive = source.emissive.is_some() && em_scale > 0.0
 
     for py_i in 0u64..h {
         let dy = py_i.to_f64() - options.y
@@ -189,6 +217,18 @@ pub fn render_prepared_lighting(
             let cr = cols[v] * gain * (ambient + direct * lr)
             let cg = cols[v + 1] * gain * (ambient + direct * lg)
             let cb = cols[v + 2] * gain * (ambient + direct * lb)
+            if use_emissive {
+                let e = match source.emissive {
+                    .Some(em) => clamp_f64(em[i] * em_scale, 0.0, 1.0)
+                    .None => 0.0
+                }
+                if e > 0.0 {
+                    let keep = 1.0 - e
+                    cr = cr * keep + cols[v] * e
+                    cg = cg * keep + cols[v + 1] * e
+                    cb = cb * keep + cols[v + 2] * e
+                }
+            }
             out[at] = source.encoder.encode(cr)
             out[at + 1] = source.encoder.encode(cg)
             out[at + 2] = source.encoder.encode(cb)
@@ -217,6 +257,7 @@ pub fn remove_painted_light(
     let dirs = source.directions.view_of()
     let cols = source.colors.view_of()
     let alphas = source.alpha.view_of()
+    let has_emissive = source.emissive.is_some()
 
     for i in 0u64..count {
         let at = i * 4
@@ -230,6 +271,15 @@ pub fn remove_painted_light(
             delight_gain_at(dirs, v, strength, lx, ly, lz)
         } else {
             1.0
+        }
+        if has_emissive {
+            let e = match source.emissive {
+                .Some(em) => clamp_f64(em[i], 0.0, 1.0)
+                .None => 0.0
+            }
+            if e > 0.0 {
+                gain = gain * (1.0 - e) + e
+            }
         }
         out[at] = source.encoder.encode(cols[v] * gain)
         out[at + 1] = source.encoder.encode(cols[v + 1] * gain)
@@ -247,5 +297,17 @@ pub fn render_lighting(
     light_mask: Option<PixelBuffer>,
 ) -> PixelBuffer fails { LighterError } {
     let prep = prepare_lighting(albedo, normals, light_mask)?
+    render_prepared_lighting(prep, options)
+}
+
+/// Convenience one-shot relighting render with optional emissive glow mask.
+pub fn render_lighting_full(
+    albedo: PixelBuffer,
+    normals: Option<PixelBuffer>,
+    options: LightOptions,
+    light_mask: Option<PixelBuffer>,
+    emissive_mask: Option<PixelBuffer>,
+) -> PixelBuffer fails { LighterError } {
+    let prep = prepare_lighting_full(albedo, normals, light_mask, emissive_mask)?
     render_prepared_lighting(prep, options)
 }

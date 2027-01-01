@@ -7,6 +7,8 @@ const WIN_H: f32 = 720.0
 const SIDEBAR_W: f32 = 328.0
 const SLIDER_W: f32 = 276.0
 const MAX_STAGE_PX: u32 = 464
+const MAX_STAGE_W: u32 = 740
+const MAX_STAGE_H: u32 = 520
 
 // Blood Crimson palette
 const C_BG: u32 = 0x100B0Eu32
@@ -31,6 +33,7 @@ pub enum ViewMode {
     Albedo
     Normal
     Mask
+    Glow
     Delit
 }
 
@@ -49,6 +52,7 @@ priv enum Msg {
     SetAmbient { v: f32 }
     SetMaskMix { v: f32 }
     ToggleDelight
+    ToggleKeepGlow
     ToggleInvertY
     SetPreset { preset: lighter.Preset }
     SetShape { v: f32 }
@@ -66,6 +70,7 @@ priv struct StudioState {
     albedo: lighter.PixelBuffer
     normal: lighter.PixelBuffer
     mask: lighter.PixelBuffer
+    emissive: lighter.PixelBuffer
     prepared: lighter.PreparedLighting
     delit: lighter.PixelBuffer
     lit: lighter.PixelBuffer
@@ -87,6 +92,7 @@ priv struct StudioState {
     ambient: f64
     mask_strength: f64
     delight_on: bool
+    keep_glow: bool
     col_r: u8
     col_g: u8
     col_b: u8
@@ -173,14 +179,15 @@ priv fn pick_zoom(w: u32, h: u32) -> u32 {
     if z < 1 { 1 } else if z > 8 { 8 } else { z }
 }
 
-/// Composite crisp integer-scaled nearest-neighbor RGBA over a dark crimson checkerboard,
-/// with a glowing point-light reticle in Lit view.
+/// Composite crisp nearest-neighbor RGBA over a dark crimson checkerboard,
+/// scaling small pixel art up cleanly (2x..8x) and fitting huge scenes inside MAX_STAGE_W x MAX_STAGE_H.
 priv fn build_display_rgba(s: StudioState) -> (u32, u32, u32, Vec<u8>) {
     let src = match s.view_mode {
         .Lit => s.lit.data.view_of()
         .Albedo => s.albedo.data.view_of()
         .Normal => s.normal.data.view_of()
         .Mask => s.mask.data.view_of()
+        .Glow => s.emissive.data.view_of()
         .Delit => s.delit.data.view_of()
     }
     let sw = s.albedo.width
@@ -188,19 +195,28 @@ priv fn build_display_rgba(s: StudioState) -> (u32, u32, u32, Vec<u8>) {
     let z = pick_zoom(sw, sh)
     let dw = sw * z
     let dh = sh * z
+    if dw > MAX_STAGE_W || dh > MAX_STAGE_H {
+        let sx_fit = MAX_STAGE_W.to_f64() / sw.to_f64()
+        let sy_fit = MAX_STAGE_H.to_f64() / sh.to_f64()
+        let scale = if sx_fit < sy_fit { sx_fit } else { sy_fit }
+        dw = std.f64.floor(sw.to_f64() * scale + 0.5).to_u32()
+        dh = std.f64.floor(sh.to_f64() * scale + 0.5).to_u32()
+        if dw < 1 { dw = 1 }
+        if dh < 1 { dh = 1 }
+    }
     let dw64 = dw.to_u64()
     let dh64 = dh.to_u64()
     let sw64 = sw.to_u64()
-    let z64 = z.to_u64()
+    let sh64 = sh.to_u64()
     let out = Vec.filled<u8>(dw64 * dh64 * 4, 255)
 
     for dy in 0u64..dh64 {
-        let sy = dy / z64
+        let sy = (dy * sh64) / dh64
         let chk_y = (dy / 12) & 1
         let row_d = dy * dw64
         let row_s = sy * sw64
         for dx in 0u64..dw64 {
-            let sx = dx / z64
+            let sx = (dx * sw64) / dw64
             let si = (row_s + sx) * 4
             let di = (row_d + dx) * 4
             let a = src[si + 3].to_u64()
@@ -230,8 +246,8 @@ priv fn build_display_rgba(s: StudioState) -> (u32, u32, u32, Vec<u8>) {
 
     // Draw glowing light reticle when viewing Lit mode
     if s.view_mode == .Lit {
-        let cx = std.f64.floor(s.lx * z.to_f64() + 0.5).to_i64()
-        let cy = std.f64.floor(s.ly * z.to_f64() + 0.5).to_i64()
+        let cx = std.f64.floor((s.lx / sw.to_f64()) * dw.to_f64() + 0.5).to_i64()
+        let cy = std.f64.floor((s.ly / sh.to_f64()) * dh.to_f64() + 0.5).to_i64()
         let dw_i = dw.to_i64()
         let dh_i = dh.to_i64()
         let y0 = if cy - 11 < 0 { 0i64 } else { cy - 11 }
@@ -294,6 +310,7 @@ priv fn recompute_relight(mut s: StudioState) needs { std.sys.Clock } {
         has_delight: s.delight_on && s.detected_light
         delight_angle: s.est_angle
         delight_influence: if s.delight_on && s.detected_light { 100.0 } else { 0.0 }
+        emissive_strength: if s.keep_glow { 100.0 } else { 0.0 }
     }
     s.lit = lighter.render_prepared_lighting(s.prepared, l_opts)
     s.relight_ms = t.elapsed_ns().to_f64() / 1000000.0
@@ -338,10 +355,14 @@ priv fn rebuild_maps(mut s: StudioState) needs { std.sys.Clock } {
     s.mask = lighter.generate_light_mask(s.albedo, lighter.default_mask_options()) catch {
         lighter.LighterError { .. } => s.mask.clone()
     }
-    let prep = lighter.prepare_lighting(
+    s.emissive = lighter.generate_emissive_mask(s.albedo, lighter.default_emissive_options()) catch {
+        lighter.LighterError { .. } => s.emissive.clone()
+    }
+    let prep = lighter.prepare_lighting_full(
         s.albedo,
         .Some(s.normal.clone()),
         .Some(s.mask.clone()),
+        if s.keep_glow { .Some(s.emissive.clone()) } else { .None },
     ) catch {
         lighter.LighterError { msg } => {
             s.status = "Error: $msg"
@@ -447,15 +468,17 @@ priv fn export_current_pack(mut s: StudioState) needs { std.sys.Fs } {
     let stem = stem_of_path(s.sprite_name)
     let p_n = std.path.join(out_dir, "${stem}_normal.png")
     let p_m = std.path.join(out_dir, "${stem}_mask.png")
+    let p_e = std.path.join(out_dir, "${stem}_emissive.png")
     let p_d = std.path.join(out_dir, "${stem}_delit.png")
     let p_l = std.path.join(out_dir, "${stem}_lit.png")
 
     let ok_n = try save_png_disk(p_n, s.normal)
     let ok_m = try save_png_disk(p_m, s.mask)
+    let ok_e = if s.keep_glow { (try save_png_disk(p_e, s.emissive)).is_ok() } else { true }
     let ok_d = try save_png_disk(p_d, s.delit)
     let ok_l = try save_png_disk(p_l, s.lit)
-    if ok_n.is_ok() && ok_m.is_ok() && ok_d.is_ok() && ok_l.is_ok() {
-        s.status = "Exported 4 PNGs -> $out_dir/${stem}_*.png"
+    if ok_n.is_ok() && ok_m.is_ok() && ok_e && ok_d.is_ok() && ok_l.is_ok() {
+        s.status = if s.keep_glow { "Exported 5 PNGs -> $out_dir/${stem}_*.png" } else { "Exported 4 PNGs -> $out_dir/${stem}_*.png" }
     } else {
         s.status = "Export failed writing to $out_dir"
     }
@@ -694,6 +717,7 @@ priv fn draw_studio(s: StudioState, mut v: ui.View<Msg>) {
                         draw_pill_btn(mut v, "v_alb", "Albedo", s.view_mode == .Albedo, false, Msg.SelectView { mode: .Albedo })
                         draw_pill_btn(mut v, "v_nrm", "Normal", s.view_mode == .Normal, false, Msg.SelectView { mode: .Normal })
                         draw_pill_btn(mut v, "v_msk", "Mask", s.view_mode == .Mask, false, Msg.SelectView { mode: .Mask })
+                        draw_pill_btn(mut v, "v_glw", "Glow", s.view_mode == .Glow, false, Msg.SelectView { mode: .Glow })
                         draw_pill_btn(mut v, "v_del", "Delit", s.view_mode == .Delit, false, Msg.SelectView { mode: .Delit })
                         draw_pill_btn(mut v, "v_ctr", "Center Light", false, false, Msg.CenterLight)
                     }
@@ -741,9 +765,10 @@ priv fn draw_studio(s: StudioState, mut v: ui.View<Msg>) {
                     draw_crimson_slider(mut v, "sl_br", "Brightness", "${std.f64.floor(s.brightness + 0.5).to_i64()}%", s.brightness, 0.0, 500.0) { val => Msg.SetBrightness { v: val } }
                     draw_crimson_slider(mut v, "sl_am", "Ambient", "${std.f64.floor(s.ambient + 0.5).to_i64()}%", s.ambient, 0.0, 100.0) { val => Msg.SetAmbient { v: val } }
                     draw_crimson_slider(mut v, "sl_mm", "Mask Influence", "${std.f64.floor(s.mask_strength + 0.5).to_i64()}%", s.mask_strength, 0.0, 100.0) { val => Msg.SetMaskMix { v: val } }
-                    v.row("lt_toggles", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                        draw_pill_btn(mut v, "tg_del", if s.delight_on { "Delight: ON" } else { "Delight: OFF" }, s.delight_on, false, Msg.ToggleDelight)
-                        draw_pill_btn(mut v, "tg_invy", if s.invert_y { "Invert Y: DX" } else { "OpenGL +Y" }, s.invert_y, false, Msg.ToggleInvertY)
+                    v.row("lt_toggles", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        draw_pill_btn(mut v, "tg_del", if s.delight_on { "Delight" } else { "Delight: OFF" }, s.delight_on, false, Msg.ToggleDelight)
+                        draw_pill_btn(mut v, "tg_glw", if s.keep_glow { "Keep Glow" } else { "Glow: OFF" }, s.keep_glow, false, Msg.ToggleKeepGlow)
+                        draw_pill_btn(mut v, "tg_invy", if s.invert_y { "DX -Y" } else { "GL +Y" }, s.invert_y, false, Msg.ToggleInvertY)
                     }
                 }
 
@@ -807,6 +832,7 @@ pub fn run_desktop(
         albedo: init_albedo.clone()
         normal: init_albedo.clone()
         mask: init_albedo.clone()
+        emissive: init_albedo.clone()
         prepared: move dummy_prep
         delit: init_albedo.clone()
         lit: init_albedo.clone()
@@ -828,6 +854,7 @@ pub fn run_desktop(
         ambient: 18.0
         mask_strength: 100.0
         delight_on: true
+        keep_glow: true
         col_r: 255
         col_g: 184
         col_b: 92
@@ -923,6 +950,10 @@ pub fn run_desktop(
                 .ToggleDelight => {
                     s.delight_on = !s.delight_on
                     recompute_relight(mut s)
+                }
+                .ToggleKeepGlow => {
+                    s.keep_glow = !s.keep_glow
+                    rebuild_maps(mut s)
                 }
                 .ToggleInvertY => {
                     s.invert_y = !s.invert_y

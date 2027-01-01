@@ -1,6 +1,6 @@
 namespace lighter.mcp_server
 
-test "mcp session initializes, lists all 6 tools, and runs lighter_pack over in-memory MemFs" {
+test "mcp session initializes, lists all 7 tools, and runs lighter_pack + lighter_emissive over MemFs" {
     provide { std.sys.MemFs } {
         let session = create_session() catch { _ => { assert(false); return } }
         let init_req = """
@@ -25,6 +25,7 @@ test "mcp session initializes, lists all 6 tools, and runs lighter_pack over in-
         assert(list_txt.contains("lighter_estimate"))
         assert(list_txt.contains("lighter_normal"))
         assert(list_txt.contains("lighter_mask"))
+        assert(list_txt.contains("lighter_emissive"))
         assert(list_txt.contains("lighter_delight"))
         assert(list_txt.contains("lighter_relight"))
         assert(list_txt.contains("lighter_pack"))
@@ -50,7 +51,7 @@ test "mcp session initializes, lists all 6 tools, and runs lighter_pack over in-
         std.sys.Fs.write("orb.png", sprite_png) catch { _ => { assert(false); return } }
 
         let call_req = """
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lighter_pack","arguments":{"input_path":"orb.png","out_dir":"out","preset":"object","preview_image":"lit"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lighter_pack","arguments":{"input_path":"orb.png","out_dir":"out","preset":"object","auto_emissive":true,"preview_image":"lit"}}}
 """
         let ev_opt = session.feed(std.bytes.of_str(call_req).view_of())
         let .Some(ev) = ev_opt else {
@@ -70,6 +71,7 @@ test "mcp session initializes, lists all 6 tools, and runs lighter_pack over in-
         assert(replies.len() == 1)
         assert(std.sys.Fs.exists("out/orb_normal.png")?)
         assert(std.sys.Fs.exists("out/orb_mask.png")?)
+        assert(std.sys.Fs.exists("out/orb_emissive.png")?)
         assert(std.sys.Fs.exists("out/orb_delit.png")?)
         assert(std.sys.Fs.exists("out/orb_preview.png")?)
         assert(std.sys.Fs.exists("out/orb_meta.json")?)

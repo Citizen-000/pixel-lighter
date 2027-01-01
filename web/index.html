@@ -43,11 +43,13 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
     }
     header {
       grid-column: 1 / -1;
-      display: flex; align-items: center; gap: 10px;
-      padding: 0 14px;
+      display: flex; align-items: center; gap: 8px;
+      padding: 0 12px;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
+      white-space: nowrap;
     }
+    header button { white-space: nowrap; padding: 4px 8px; font-size: 12px; }
     .brand {
       display: flex; align-items: baseline; gap: 8px; margin-right: 10px;
     }
@@ -231,16 +233,20 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       <button id="btn-load-albedo" class="primary">Load PNG</button>
       <input id="file-albedo" type="file" accept="image/png,image/webp,image/jpeg" hidden />
       <div class="seg-group" id="sample-switch" title="Load a bundled showcase sprite">
-        <button data-sample="knight" class="active">Lantern Knight</button>
+        <button data-sample="knight" class="active">Knight</button>
         <button data-sample="watchtower">Watchtower</button>
-        <button data-sample="badge">Lantern Badge</button>
+        <button data-sample="badge">Badge</button>
       </div>
       <button id="btn-watch" title="Auto-reload linked PNGs when saved (Chrome/Edge)">Watch: Off</button>
       <div class="spacer"></div>
-      <button id="btn-export-normal" disabled>Export Normal</button>
-      <button id="btn-export-mask" disabled>Export Mask</button>
-      <button id="btn-export-delit" disabled>Export Delit</button>
-      <button id="btn-export-lit" class="primary" disabled>Export Lit PNG</button>
+      <span style="font-size:11px;color:var(--muted);font-family:var(--mono);">Export:</span>
+      <div class="seg-group">
+        <button id="btn-export-normal" disabled>Normal</button>
+        <button id="btn-export-mask" disabled>Mask</button>
+        <button id="btn-export-emissive" disabled>Glow</button>
+        <button id="btn-export-delit" disabled>Delit</button>
+        <button id="btn-export-lit" class="primary" disabled>Lit PNG</button>
+      </div>
     </header>
 
     <section class="stage-wrap">
@@ -250,6 +256,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
           <button data-view="albedo">Albedo</button>
           <button data-view="normal">Normal</button>
           <button data-view="mask">Mask</button>
+          <button data-view="emissive">Glow</button>
           <button data-view="delit">Delit</button>
         </div>
         <div class="seg-group">
@@ -316,6 +323,19 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
           <div class="field">
             <div class="field-head"><span>Light Mask Influence (%)</span><output id="out-mask-mix">100</output></div>
             <input id="inp-mask-mix" type="range" min="0" max="100" step="1" value="100" />
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-title"><span>Self-Lit Glow (Emissive)</span><span id="perf-emissive"></span></div>
+          <label class="check"><input id="chk-emissive" type="checkbox" checked /> Keep glowing flames/eyes untouched by light &amp; shadow</label>
+          <div class="field">
+            <div class="field-head"><span>Glow Preservation (%)</span><output id="out-emissive-mix">100</output></div>
+            <input id="inp-emissive-mix" type="range" min="0" max="100" step="1" value="100" />
+          </div>
+          <div class="row">
+            <button id="btn-auto-glow" class="small" style="flex:1;" disabled>Auto-Detect Glow</button>
+            <button id="btn-clear-glow" class="small" style="flex:1;" disabled>Clear Auto Glow</button>
           </div>
         </div>
 
@@ -410,6 +430,19 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
           </div>
           <button id="btn-regen-mask" class="primary" disabled>Regenerate Light Mask</button>
         </div>
+
+        <div class="section">
+          <div class="section-title"><span>Auto Glow Detector (Blood WASM)</span></div>
+          <div class="field">
+            <div class="field-head"><span>Strictness Threshold</span><output id="out-em-thresh">50</output></div>
+            <input id="inp-em-thresh" type="range" min="0" max="100" step="1" value="50" />
+          </div>
+          <div class="field">
+            <div class="field-head"><span>1px Halo Bleed (%)</span><output id="out-em-halo">50</output></div>
+            <input id="inp-em-halo" type="range" min="0" max="100" step="1" value="50" />
+          </div>
+          <button id="btn-regen-emissive" class="primary" disabled>Regenerate Glow Mask</button>
+        </div>
       </div>
 
       <!-- MODIFY / HINTS TAB -->
@@ -420,6 +453,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
             <div class="seg-group" id="mod-target">
               <button data-target="normal" class="active">Normal</button>
               <button data-target="mask">Mask</button>
+              <button data-target="emissive">Glow</button>
             </div>
             <div class="seg-group" id="mod-tool">
               <button data-tool="off" class="active" title="Move light">Light</button>
@@ -475,6 +509,19 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
           <button id="btn-hint-apply-m" class="primary small" disabled>Apply Mask Hint</button>
         </div>
 
+        <div class="section hidden" id="sec-emissive-edit">
+          <div class="section-title"><span>Mark Self-Lit Glow ("Leave Alone")</span></div>
+          <div class="field">
+            <div class="field-head"><span>Emissive Strength (%)</span><output id="out-hint-emissive">100</output></div>
+            <input id="inp-hint-emissive" type="range" min="0" max="100" step="1" value="100" />
+          </div>
+          <div class="row">
+            <button id="btn-hint-em-leave" class="primary small" style="flex:1;" disabled>Mark as Glow (100%)</button>
+            <button id="btn-hint-em-clear" class="small" style="flex:1;" disabled>Unmark Glow (0%)</button>
+          </div>
+          <button id="btn-hint-apply-e" class="small" disabled>Apply Custom Glow %</button>
+        </div>
+
         <div class="section">
           <div class="section-title">
             <span>Saved Hint Groups (<span id="hint-total">0</span>)</span>
@@ -507,6 +554,11 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
             <button class="small" id="btn-load-mask">Load PNG</button>
           </div>
           <input id="file-mask" type="file" accept="image/png" hidden />
+          <div class="row-between">
+            <span id="info-emissive" style="font-size:12px;">Glow: auto-detected</span>
+            <button class="small" id="btn-load-emissive">Load PNG</button>
+          </div>
+          <input id="file-emissive" type="file" accept="image/png" hidden />
         </div>
 
         <div class="section">
@@ -548,8 +600,10 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       albedo: null,          // Uint8ClampedArray
       baseNormal: null,      // generated or loaded before hints
       baseMask: null,
+      baseEmissive: null,    // auto-detected or loaded before hints
       normal: null,          // after hints
       mask: null,            // after hints
+      emissive: null,        // after hints
       delit: null,
       lit: null,
       estimate: null,        // { angle, fit } | null
@@ -573,7 +627,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       selSubtract: false,
       marqueeStart: null,
       marqueeNow: null,
-      hints: { width: 0, height: 0, normal_groups: [], mask_groups: [] },
+      hints: { width: 0, height: 0, normal_groups: [], mask_groups: [], emissive_groups: [] },
       nextHintId: 1,
       prepHandle: 0n,
       prepOutBlk: null,
@@ -716,33 +770,91 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       applyHintsAndRender();
     }
 
+    function runWasmEmissive() {
+      if (!state.wasm || !state.albedo) return;
+      const t0 = performance.now();
+      const ex = state.wasm;
+      const inp = wasmCopyIn(state.albedo);
+      const out = wasmAllocOut(state.albedo.length);
+      try {
+        let flags = 0;
+        if ($("chk-hide-bg").checked) flags |= 1;
+        const ok = ex.pl_emissive(
+          inp.ptr, inp.len, state.width, state.height,
+          Number($("inp-em-thresh").value),
+          Number($("inp-em-halo").value),
+          flags,
+          hexToRgb24($("inp-bg-color").value),
+          out.ptr, out.len,
+        );
+        if (!ok) throw new Error("pl_emissive failed");
+        state.baseEmissive = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, out.ptr, out.len));
+      } finally {
+        wasmFree(inp);
+        wasmFree(out);
+      }
+      $("perf-emissive").textContent = `${(performance.now() - t0).toFixed(1)} ms`;
+      $("info-emissive").textContent = "Glow: auto-detected";
+      applyHintsAndRender();
+    }
+
+    function clearBaseEmissive() {
+      if (!state.albedo) return;
+      const blank = new Uint8ClampedArray(state.albedo.length);
+      for (let i = 0; i < state.albedo.length; i += 4) blank[i + 3] = state.albedo[i + 3];
+      state.baseEmissive = blank;
+      $("info-emissive").textContent = "Glow: manual hints only";
+      applyHintsAndRender();
+    }
+
     function applyHintsAndRender() {
       if (!state.albedo) return;
       state.normal = state.baseNormal ? new Uint8ClampedArray(state.baseNormal) : null;
       state.mask = state.baseMask ? new Uint8ClampedArray(state.baseMask) : null;
+      state.emissive = state.baseEmissive ? new Uint8ClampedArray(state.baseEmissive) : null;
 
-      if (state.wasm && (state.hints.normal_groups.length > 0 || state.hints.mask_groups.length > 0)) {
+      if (state.wasm && (state.hints.normal_groups.length > 0 || state.hints.mask_groups.length > 0 || state.hints.emissive_groups.length > 0)) {
         const ex = state.wasm;
-        const nBlk = state.normal ? wasmCopyIn(state.normal) : { ptr: 0, len: 0 };
-        const mBlk = state.mask ? wasmCopyIn(state.mask) : { ptr: 0, len: 0 };
         const jsonBytes = new TextEncoder().encode(JSON.stringify(state.hints));
         const hBlk = wasmCopyIn(jsonBytes);
         try {
-          const ok = ex.pl_apply_hints(
-            nBlk.ptr, nBlk.len,
-            mBlk.ptr, mBlk.len,
-            state.width, state.height,
-            hBlk.ptr, hBlk.len,
-            Number($("inp-strength").value),
-            $("chk-invert-y").checked ? 1 : 0,
-          );
-          if (ok) {
-            if (state.normal) state.normal = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, nBlk.ptr, nBlk.len));
-            if (state.mask) state.mask = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, mBlk.ptr, mBlk.len));
+          if (state.hints.normal_groups.length > 0 || state.hints.mask_groups.length > 0) {
+            const nBlk = state.normal ? wasmCopyIn(state.normal) : { ptr: 0, len: 0 };
+            const mBlk = state.mask ? wasmCopyIn(state.mask) : { ptr: 0, len: 0 };
+            try {
+              const ok = ex.pl_apply_hints(
+                nBlk.ptr, nBlk.len,
+                mBlk.ptr, mBlk.len,
+                state.width, state.height,
+                hBlk.ptr, hBlk.len,
+                Number($("inp-strength").value),
+                $("chk-invert-y").checked ? 1 : 0,
+              );
+              if (ok) {
+                if (state.normal) state.normal = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, nBlk.ptr, nBlk.len));
+                if (state.mask) state.mask = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, mBlk.ptr, mBlk.len));
+              }
+            } finally {
+              wasmFree(nBlk);
+              wasmFree(mBlk);
+            }
+          }
+          if (state.hints.emissive_groups.length > 0) {
+            if (!state.emissive) {
+              state.emissive = new Uint8ClampedArray(state.albedo.length);
+              for (let i = 0; i < state.albedo.length; i += 4) state.emissive[i + 3] = state.albedo[i + 3];
+            }
+            const eBlk = wasmCopyIn(state.emissive);
+            try {
+              const ok = ex.pl_apply_emissive_hints(eBlk.ptr, eBlk.len, state.width, state.height, hBlk.ptr, hBlk.len);
+              if (ok) {
+                state.emissive = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, eBlk.ptr, eBlk.len));
+              }
+            } finally {
+              wasmFree(eBlk);
+            }
           }
         } finally {
-          wasmFree(nBlk);
-          wasmFree(mBlk);
           wasmFree(hBlk);
         }
       }
@@ -768,11 +880,14 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       const aBlk = wasmCopyIn(state.albedo);
       const nBlk = state.normal ? wasmCopyIn(state.normal) : { ptr: 0, len: 0 };
       const mBlk = state.mask ? wasmCopyIn(state.mask) : { ptr: 0, len: 0 };
+      const useEm = $("chk-emissive").checked && state.emissive;
+      const eBlk = useEm ? wasmCopyIn(state.emissive) : { ptr: 0, len: 0 };
       try {
-        state.prepHandle = ex.pl_prep_create(
+        state.prepHandle = ex.pl_prep_create_ex(
           aBlk.ptr, aBlk.len,
           nBlk.ptr, nBlk.len,
           mBlk.ptr, mBlk.len,
+          eBlk.ptr, eBlk.len,
           state.width, state.height,
           $("chk-hide-bg").checked ? 1 : 0,
           hexToRgb24($("inp-bg-color").value),
@@ -782,6 +897,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
         wasmFree(aBlk);
         wasmFree(nBlk);
         wasmFree(mBlk);
+        wasmFree(eBlk);
       }
     }
 
@@ -807,7 +923,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       if ($("chk-invert-y").checked) flags |= 1;
       if (d.on) flags |= 2;
 
-      ex.pl_prep_relight(
+      ex.pl_prep_relight_ex(
         state.prepHandle,
         state.lightX, state.lightY, Number($("inp-lz").value),
         Number($("inp-brightness").value),
@@ -817,6 +933,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
         hexToRgb24($("inp-light-color").value),
         flags,
         d.angle, d.inf,
+        $("chk-emissive").checked ? Number($("inp-emissive-mix").value) : 0,
         outBlk.ptr, outBlk.len,
       );
       state.lit = new Uint8ClampedArray(new Uint8Array(ex.memory.buffer, outBlk.ptr, outBlk.len));
@@ -848,6 +965,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       if (state.view === "albedo") pixels = state.albedo;
       else if (state.view === "normal") pixels = state.normal || state.albedo;
       else if (state.view === "mask") pixels = state.mask || state.albedo;
+      else if (state.view === "emissive") pixels = state.emissive || state.albedo;
       else if (state.view === "delit") pixels = state.delit || state.albedo;
       ctx.putImageData(new ImageData(pixels, state.width, state.height), 0, 0);
       applyViewportTransform();
@@ -945,7 +1063,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       state.albedo = new Uint8ClampedArray(rgba);
       state.selection = new Uint8Array(width * height);
       state.selUndo = [];
-      state.hints = { width, height, normal_groups: [], mask_groups: [] };
+      state.hints = { width, height, normal_groups: [], mask_groups: [], emissive_groups: [] };
       state.lightX = Math.round(width * 0.28);
       state.lightY = Math.round(height * 0.24);
       const diag = Math.hypot(width, height);
@@ -956,13 +1074,19 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       $("drop-empty").classList.add("hidden");
       $("st-size").textContent = `${width}×${height}`;
       $("info-albedo").textContent = `Albedo: ${filename} (${width}×${height})`;
-      for (const id of ["btn-export-normal", "btn-export-mask", "btn-export-delit", "btn-export-lit", "btn-regen-normal", "btn-regen-mask", "btn-fill-holes", "btn-sel-clear", "btn-hint-avg", "btn-hint-apply-n", "btn-hint-apply-m"]) {
+      for (const id of [
+        "btn-export-normal", "btn-export-mask", "btn-export-emissive", "btn-export-delit", "btn-export-lit",
+        "btn-regen-normal", "btn-regen-mask", "btn-regen-emissive", "btn-auto-glow", "btn-clear-glow",
+        "btn-fill-holes", "btn-sel-clear", "btn-hint-avg", "btn-hint-apply-n", "btn-hint-apply-m",
+        "btn-hint-em-leave", "btn-hint-em-clear", "btn-hint-apply-e",
+      ]) {
         $(id).disabled = false;
       }
 
       runWasmEstimate();
       runWasmNormal();
       runWasmMask();
+      runWasmEmissive();
       renderHintList();
       fitView();
     }
@@ -1161,33 +1285,156 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       applyHintsAndRender();
     }
 
+    function addEmissiveHint(strength) {
+      const pixels = selectedPixelList();
+      if (pixels.length === 0) return;
+      state.hints.emissive_groups.push({
+        id: state.nextHintId++,
+        strength: Math.max(0, Math.min(100, Number(strength))),
+        pixels,
+      });
+      $("chk-emissive").checked = true;
+      renderHintList();
+      applyHintsAndRender();
+    }
+
+    const VALID_HINT_DIRS = new Set([
+      "None", "Front", "Up", "Down", "Left", "Right",
+      "UpLeft", "UpRight", "DownLeft", "DownRight",
+      "Existing", "Auto", "Facet",
+    ]);
+
+    function isFiniteNum(v) {
+      return typeof v === "number" && Number.isFinite(v);
+    }
+
+    function validatePixels(arr, maxPixels) {
+      if (!Array.isArray(arr)) throw new Error("pixels must be an array");
+      const out = [];
+      for (let i = 0; i < arr.length; i++) {
+        const p = arr[i];
+        if (!Number.isInteger(p) || p < 0 || (maxPixels > 0 && p >= maxPixels)) {
+          throw new Error(`pixel index out of range at [${i}]`);
+        }
+        out.push(p);
+      }
+      return out;
+    }
+
+    function validateImportedHints(raw) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("hints JSON must be an object");
+      }
+      const maxPixels = state.width > 0 && state.height > 0 ? state.width * state.height : 64000000;
+      const w = raw.width === undefined ? state.width : raw.width;
+      const h = raw.height === undefined ? state.height : raw.height;
+      if (!Number.isInteger(w) || w < 0 || !Number.isInteger(h) || h < 0) {
+        throw new Error("width and height must be non-negative integers");
+      }
+
+      const normIn = raw.normal_groups === undefined ? [] : raw.normal_groups;
+      const maskIn = raw.mask_groups === undefined ? [] : raw.mask_groups;
+      const emIn = raw.emissive_groups === undefined ? [] : raw.emissive_groups;
+      if (!Array.isArray(normIn) || !Array.isArray(maskIn) || !Array.isArray(emIn)) {
+        throw new Error("normal_groups, mask_groups, and emissive_groups must be arrays");
+      }
+      if (normIn.length + maskIn.length + emIn.length > 2048) {
+        throw new Error("too many hint groups (max 2048)");
+      }
+
+      const normal_groups = normIn.map((g, idx) => {
+        if (!g || typeof g !== "object" || Array.isArray(g)) throw new Error(`normal_groups[${idx}] must be an object`);
+        if (typeof g.direction !== "string" || !VALID_HINT_DIRS.has(g.direction)) {
+          throw new Error(`normal_groups[${idx}] has unknown direction`);
+        }
+        const id = g.id === undefined ? idx + 1 : g.id;
+        const tilt = g.tilt === undefined ? 45 : g.tilt;
+        const base_tilt = g.base_tilt === undefined ? 45 : g.base_tilt;
+        const avg_x = g.avg_x === undefined ? 0 : g.avg_x;
+        const avg_y = g.avg_y === undefined ? 0 : g.avg_y;
+        const avg_z = g.avg_z === undefined ? 1 : g.avg_z;
+        if (!Number.isInteger(id) || id < 0 || !isFiniteNum(tilt) || !isFiniteNum(base_tilt) || !isFiniteNum(avg_x) || !isFiniteNum(avg_y) || !isFiniteNum(avg_z)) {
+          throw new Error(`normal_groups[${idx}] has invalid numeric field`);
+        }
+        return {
+          id,
+          direction: g.direction,
+          tilt: Math.max(-180, Math.min(180, tilt)),
+          base_tilt: Math.max(-180, Math.min(180, base_tilt)),
+          has_average: Boolean(g.has_average),
+          avg_x,
+          avg_y,
+          avg_z,
+          pixels: validatePixels(g.pixels, maxPixels),
+        };
+      });
+
+      const mask_groups = maskIn.map((g, idx) => {
+        if (!g || typeof g !== "object" || Array.isArray(g)) throw new Error(`mask_groups[${idx}] must be an object`);
+        if (!isFiniteNum(g.brightness)) throw new Error(`mask_groups[${idx}].brightness must be a finite number`);
+        if (g.relative !== undefined && typeof g.relative !== "boolean") {
+          throw new Error(`mask_groups[${idx}].relative must be a boolean`);
+        }
+        return {
+          brightness: Math.max(-100, Math.min(100, g.brightness)),
+          relative: g.relative === undefined ? true : g.relative,
+          pixels: validatePixels(g.pixels, maxPixels),
+        };
+      });
+
+      const emissive_groups = emIn.map((g, idx) => {
+        if (!g || typeof g !== "object" || Array.isArray(g)) throw new Error(`emissive_groups[${idx}] must be an object`);
+        const id = g.id === undefined ? idx + 1 : g.id;
+        const strength = g.strength === undefined ? 100 : g.strength;
+        if (!Number.isInteger(id) || id < 0 || !isFiniteNum(strength)) {
+          throw new Error(`emissive_groups[${idx}] has invalid numeric field`);
+        }
+        return {
+          id,
+          strength: Math.max(0, Math.min(100, strength)),
+          pixels: validatePixels(g.pixels, maxPixels),
+        };
+      });
+
+      return { width: w, height: h, normal_groups, mask_groups, emissive_groups };
+    }
+
     function renderHintList() {
       const list = $("hint-list");
-      list.innerHTML = "";
-      const total = state.hints.normal_groups.length + state.hints.mask_groups.length;
+      list.textContent = "";
+      const total = state.hints.normal_groups.length + state.hints.mask_groups.length + state.hints.emissive_groups.length;
       $("hint-total").textContent = String(total);
       $("btn-hints-export").disabled = total === 0;
       $("btn-hints-clear").disabled = total === 0;
 
-      state.hints.normal_groups.forEach((g, idx) => {
+      const addRow = (label, onDelete) => {
         const div = document.createElement("div");
         div.className = "hint-item";
-        div.innerHTML = `<span>N#${g.id} ${g.direction} ${g.tilt}° (${g.pixels.length}px)</span>`;
+        const span = document.createElement("span");
+        span.textContent = label;
         const del = document.createElement("button");
-        del.className = "small"; del.textContent = "×";
-        del.onclick = () => { state.hints.normal_groups.splice(idx, 1); renderHintList(); applyHintsAndRender(); };
+        del.className = "small";
+        del.textContent = "×";
+        del.onclick = onDelete;
+        div.appendChild(span);
         div.appendChild(del);
         list.appendChild(div);
+      };
+
+      state.hints.normal_groups.forEach((g, idx) => {
+        addRow(`N#${g.id} ${g.direction} ${g.tilt}° (${g.pixels.length}px)`, () => {
+          state.hints.normal_groups.splice(idx, 1); renderHintList(); applyHintsAndRender();
+        });
       });
       state.hints.mask_groups.forEach((g, idx) => {
-        const div = document.createElement("div");
-        div.className = "hint-item";
-        div.innerHTML = `<span>M#${idx + 1} ${g.relative ? (g.brightness >= 0 ? "+" : "") : "="}${g.brightness}% (${g.pixels.length}px)</span>`;
-        const del = document.createElement("button");
-        del.className = "small"; del.textContent = "×";
-        del.onclick = () => { state.hints.mask_groups.splice(idx, 1); renderHintList(); applyHintsAndRender(); };
-        div.appendChild(del);
-        list.appendChild(div);
+        addRow(`M#${idx + 1} ${g.relative ? (g.brightness >= 0 ? "+" : "") : "="}${g.brightness}% (${g.pixels.length}px)`, () => {
+          state.hints.mask_groups.splice(idx, 1); renderHintList(); applyHintsAndRender();
+        });
+      });
+      state.hints.emissive_groups.forEach((g, idx) => {
+        addRow(`G#${g.id} ${g.strength === 0 ? "unmark" : `${g.strength}% glow`} (${g.pixels.length}px)`, () => {
+          state.hints.emissive_groups.splice(idx, 1); renderHintList(); applyHintsAndRender();
+        });
       });
     }
 
@@ -1413,7 +1660,8 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       if ($("chk-invert-y").checked) args.push("--invert-y");
       if ($("chk-manual-angle").checked) args.push(`--light-angle ${$("inp-manual-angle").value}`);
       if (Number($("inp-light-inf").value) !== 60) args.push(`--light-influence ${$("inp-light-inf").value}`);
-      if (state.hints.normal_groups.length + state.hints.mask_groups.length > 0) args.push("--hints hints.json");
+      if ($("chk-emissive").checked) args.push("--auto-emissive");
+      if (state.hints.normal_groups.length + state.hints.mask_groups.length + state.hints.emissive_groups.length > 0) args.push("--hints hints.json");
       $("cli-preview").textContent = args.join(" ");
     }
 
@@ -1438,6 +1686,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
         for (const b of $("mod-target").querySelectorAll("button")) b.classList.toggle("active", b === btn);
         $("sec-normal-edit").classList.toggle("hidden", state.modTarget !== "normal");
         $("sec-mask-edit").classList.toggle("hidden", state.modTarget !== "mask");
+        $("sec-emissive-edit").classList.toggle("hidden", state.modTarget !== "emissive");
       };
     }
     for (const btn of $("mod-tool").querySelectorAll("button")) {
@@ -1461,6 +1710,10 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
     bindRange("inp-brightness", "out-brightness", runWasmDelightAndRelight);
     bindRange("inp-ambient", "out-ambient", runWasmDelightAndRelight);
     bindRange("inp-mask-mix", "out-mask-mix", runWasmDelightAndRelight);
+    bindRange("inp-emissive-mix", "out-emissive-mix", runWasmDelightAndRelight);
+    bindRange("inp-em-thresh", "out-em-thresh", runWasmEmissive);
+    bindRange("inp-em-halo", "out-em-halo", runWasmEmissive);
+    bindRange("inp-hint-emissive", "out-hint-emissive", () => {});
     bindRange("inp-delight-angle", "out-delight-angle", () => { $("chk-delight-auto").checked = false; runWasmDelightAndRelight(); });
     bindRange("inp-delight-inf", "out-delight-inf", runWasmDelightAndRelight);
     bindRange("inp-shape", "out-shape", runWasmNormal);
@@ -1490,9 +1743,13 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
     };
     $("inp-manual-angle").oninput = runWasmNormal;
     $("chk-invert-y").onchange = () => { drawNormalSphere(); runWasmNormal(); };
-    $("chk-hide-bg").onchange = () => { runWasmNormal(); runWasmMask(); };
-    $("inp-bg-color").oninput = () => { if ($("chk-hide-bg").checked) { runWasmNormal(); runWasmMask(); } };
+    $("chk-hide-bg").onchange = () => { runWasmNormal(); runWasmMask(); runWasmEmissive(); };
+    $("inp-bg-color").oninput = () => { if ($("chk-hide-bg").checked) { runWasmNormal(); runWasmMask(); runWasmEmissive(); } };
     $("inp-light-color").oninput = runWasmDelightAndRelight;
+    $("chk-emissive").onchange = () => { rebuildPreparedHandle(); runWasmDelightAndRelight(); };
+    $("btn-auto-glow").onclick = () => { $("chk-emissive").checked = true; runWasmEmissive(); };
+    $("btn-clear-glow").onclick = clearBaseEmissive;
+    $("btn-regen-emissive").onclick = () => { $("chk-emissive").checked = true; runWasmEmissive(); };
     $("chk-delight").onchange = runWasmDelightAndRelight;
     $("chk-delight-auto").onchange = () => { runWasmEstimate(); runWasmDelightAndRelight(); };
     $("chk-mask-rel").onchange = () => {
@@ -1534,7 +1791,10 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
     $("btn-hint-apply-n").onclick = () => addNormalHint(state.selectedDir);
     $("btn-hint-avg").onclick = () => addNormalHint("Auto");
     $("btn-hint-apply-m").onclick = addMaskHint;
-    $("btn-hints-clear").onclick = () => { state.hints.normal_groups = []; state.hints.mask_groups = []; renderHintList(); applyHintsAndRender(); };
+    $("btn-hint-em-leave").onclick = () => addEmissiveHint(100);
+    $("btn-hint-em-clear").onclick = () => addEmissiveHint(0);
+    $("btn-hint-apply-e").onclick = () => addEmissiveHint(Number($("inp-hint-emissive").value));
+    $("btn-hints-clear").onclick = () => { state.hints.normal_groups = []; state.hints.mask_groups = []; state.hints.emissive_groups = []; renderHintList(); applyHintsAndRender(); };
     $("btn-hints-export").onclick = () => {
       const blob = new Blob([JSON.stringify(state.hints, null, 2)], { type: "application/json" });
       const a = document.createElement("a");
@@ -1545,10 +1805,20 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
     $("btn-hints-import").onclick = () => $("file-hints").click();
     $("file-hints").onchange = async (e) => {
       const f = e.target.files?.[0];
+      e.target.value = "";
       if (!f) return;
-      state.hints = JSON.parse(await f.text());
-      renderHintList();
-      applyHintsAndRender();
+      try {
+        const parsed = JSON.parse(await f.text());
+        state.hints = validateImportedHints(parsed);
+        let maxId = 0;
+        for (const g of state.hints.normal_groups) if (g.id > maxId) maxId = g.id;
+        for (const g of state.hints.emissive_groups) if (g.id > maxId) maxId = g.id;
+        state.nextHintId = maxId + 1;
+        renderHintList();
+        applyHintsAndRender();
+      } catch (err) {
+        alert(`Invalid hints JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
     };
 
     async function pickAlbedo() {
@@ -1596,6 +1866,17 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
       $("info-mask").textContent = `Mask: ${f.name}`;
       applyHintsAndRender();
     };
+    $("btn-load-emissive").onclick = () => $("file-emissive").click();
+    $("file-emissive").onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f || !state.albedo) return;
+      const img = await decodeImageFile(f);
+      if (img.width !== state.width || img.height !== state.height) return alert("Glow mask dimensions must match albedo.");
+      state.baseEmissive = new Uint8ClampedArray(img.data);
+      $("chk-emissive").checked = true;
+      $("info-emissive").textContent = `Glow: ${f.name}`;
+      applyHintsAndRender();
+    };
 
     $("btn-watch").onclick = () => {
       state.watchOn = !state.watchOn;
@@ -1619,6 +1900,7 @@ and @xprite/lighter (MIT, Copyright (c) 2026 rhinoc).
 
     $("btn-export-normal").onclick = () => downloadRgbaPng(state.normal, "normal");
     $("btn-export-mask").onclick = () => downloadRgbaPng(state.mask, "mask");
+    $("btn-export-emissive").onclick = () => downloadRgbaPng(state.emissive, "emissive");
     $("btn-export-delit").onclick = () => { runWasmDelightAndRelight(); downloadRgbaPng(state.delit, "delit"); };
     $("btn-export-lit").onclick = () => downloadRgbaPng(state.lit, "lit");
     $("btn-copy-cli").onclick = () => navigator.clipboard?.writeText($("cli-preview").textContent);

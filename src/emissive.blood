@@ -1,0 +1,108 @@
+namespace lighter
+
+/// Create an all-zero emissive mask preserving straight alpha (for pure manual glow hints).
+pub fn blank_emissive_mask(albedo: PixelBuffer) -> PixelBuffer fails { LighterError } {
+    albedo.validate()?
+    let n = albedo.pixel_count()
+    let out = Vec.filled<u8>(n * 4, 0)
+    for i in 0u64..n {
+        let at = i * 4
+        out[at + 3] = albedo.data[at + 3]
+    }
+    PixelBuffer { width: albedo.width, height: albedo.height, data: out }
+}
+
+/// Automatically detect self-lit glowing regions (flames, glowing eyes, magic cores, LEDs)
+/// while avoiding matte stone/cloth highlights.
+///
+/// Output is a grayscale straight-alpha PNG buffer where 255 = 100% self-lit ("leave alone")
+/// and 0 = lit normally by dynamic point lights.
+pub fn generate_emissive_mask(
+    albedo: PixelBuffer,
+    options: EmissiveOptions,
+) -> PixelBuffer fails { LighterError } {
+    albedo.validate()?
+    let w = albedo.width.to_u64()
+    let h = albedo.height.to_u64()
+    let n = w * h
+
+    // Map threshold 0..100 around balanced default 50:
+    // higher threshold = stricter (fewer pixels), lower threshold = broader glow capture.
+    let t = clamp_f64(options.threshold, 0.0, 100.0)
+    let shift = (t - 50.0) / 50.0 // -1.0 .. +1.0
+    let core_val_min = clamp_f64(0.92 + shift * 0.07, 0.72, 0.99)
+    let core_lum_min = clamp_f64(0.84 + shift * 0.12, 0.62, 0.98)
+    let vivid_val_min = clamp_f64(0.86 + shift * 0.10, 0.66, 0.98)
+    let vivid_lum_min = clamp_f64(0.62 + shift * 0.14, 0.42, 0.88)
+    let vivid_sat_min = clamp_f64(0.48 + shift * 0.14, 0.25, 0.80)
+    let halo_weight = clamp_f64(options.halo, 0.0, 100.0) / 100.0
+
+    let opaque = Vec.filled<u8>(n, 0)
+    let core = Vec.filled<u8>(n, 0)
+    let lums = Vec.filled<f64>(n, 0.0)
+    let sats = Vec.filled<f64>(n, 0.0)
+
+    for i in 0u64..n {
+        let at = i * 4
+        let a = albedo.data[at + 3]
+        if a == 0 {
+            continue
+        }
+        let r = albedo.data[at]
+        let g = albedo.data[at + 1]
+        let b = albedo.data[at + 2]
+        if options.hide_bg && r == options.bg_r && g == options.bg_g && b == options.bg_b {
+            continue
+        }
+        opaque[i] = 1
+        let rf = r.to_f64()
+        let gf = g.to_f64()
+        let bf = b.to_f64()
+        let mx = if rf >= gf && rf >= bf { rf } else if gf >= bf { gf } else { bf }
+        let mn = if rf <= gf && rf <= bf { rf } else if gf <= bf { gf } else { bf }
+        let val = mx / 255.0
+        let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 }
+        let lum = (RED_LUMINANCE * rf + GREEN_LUMINANCE * gf + BLUE_LUMINANCE * bf) / 255.0
+        lums[i] = lum
+        sats[i] = sat
+
+        let is_hot_core = val >= core_val_min && lum >= core_lum_min
+        let is_vivid_emitter = val >= vivid_val_min && lum >= vivid_lum_min && sat >= vivid_sat_min
+        if is_hot_core || is_vivid_emitter {
+            core[i] = 1
+        }
+    }
+
+    let out = Vec.filled<u8>(n * 4, 0)
+    let halo_byte = clamp_u8(255.0 * halo_weight)
+    let halo_lum_min = clamp_f64(0.45 + shift * 0.10, 0.25, 0.72)
+    let halo_sat_min = clamp_f64(0.40 + shift * 0.10, 0.20, 0.70)
+
+    for y in 0u64..h {
+        let row = y * w
+        for x in 0u64..w {
+            let i = row + x
+            let at = i * 4
+            out[at + 3] = albedo.data[at + 3]
+            if opaque[i] == 0 {
+                continue
+            }
+            let v: u8 = if core[i] != 0 {
+                255
+            } else if halo_byte > 0 && lums[i] >= halo_lum_min && sats[i] >= halo_sat_min {
+                let near = (x > 0 && core[i - 1] != 0)
+                    || (x + 1 < w && core[i + 1] != 0)
+                    || (y > 0 && core[i - w] != 0)
+                    || (y + 1 < h && core[i + w] != 0)
+                if near { halo_byte } else { 0 }
+            } else {
+                0
+            }
+            out[at] = v
+            out[at + 1] = v
+            out[at + 2] = v
+        }
+    }
+
+    PixelBuffer { width: albedo.width, height: albedo.height, data: out }
+}

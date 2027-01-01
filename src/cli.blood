@@ -46,6 +46,7 @@ priv struct PackReport {
     pub painted_light_fit: f64
     pub normal_path: str
     pub mask_path: str
+    pub emissive_path: str = ""
     pub delit_path: str
     pub preview_path: str
 }
@@ -65,12 +66,13 @@ Usage:
   lighter ui       [in.png] [--preset NAME]   (launches native desktop studio with optional sprite)
   lighter normal   <in.png> -o <out.png> [options]
   lighter mask     <in.png> -o <out.png> [options]
-  lighter delight  <in.png> -o <out.png> [--normal n.png] [--angle DEG|auto] [--influence 0..100] [--invert-y]
-  lighter relight  <in.png> -o <out.png> [--normal n.png] [--mask m.png] [--lx X] [--ly Y] [--lz Z] [--brightness N] [--ambient N] [--falloff R] [--color RRGGBB] [--mask-strength N] [--delight-angle DEG|auto] [--delight-influence N] [--invert-y]
+  lighter emissive <in.png> -o <out.png> [--threshold 0..100] [--halo 0..100] [--hints hints.json] [--bg RRGGBB]
+  lighter delight  <in.png> -o <out.png> [--normal n.png] [--emissive e.png|--auto-emissive] [--angle DEG|auto] [--influence 0..100] [--invert-y]
+  lighter relight  <in.png> -o <out.png> [--normal n.png] [--mask m.png] [--emissive e.png|--auto-emissive] [--emissive-strength 0..100] [--lx X] [--ly Y] [--lz Z] [--brightness N] [--ambient N] [--falloff R] [--color RRGGBB] [--mask-strength N] [--delight-angle DEG|auto] [--delight-influence N] [--invert-y]
   lighter estimate <in.png>
-  lighter pack     <in.png> --out-dir <dir> [--stem NAME] [normal/mask/light options]
+  lighter pack     <in.png> --out-dir <dir> [--stem NAME] [--auto-emissive|--emissive e.png] [normal/mask/light options]
   lighter bench    <in.png> [--preset object|character|architecture|terrain] [--iters N]
-  lighter mcp      (starts stdio JSON-RPC 2.0 MCP server with all 6 lighter_* tools)
+  lighter mcp      (starts stdio JSON-RPC 2.0 MCP server with all 7 lighter_* tools)
 
 Normal options:
   --preset object|character|architecture|terrain   (default: object)
@@ -243,7 +245,12 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
     let stem = ""
     let normal_in = ""
     let mask_in = ""
+    let emissive_in = ""
     let hints_path = ""
+    let auto_emissive = false
+    let emissive_threshold = 50.0
+    let emissive_halo = 50.0
+    let emissive_strength = 100.0
 
     let preset: lighter.Preset = .Object
     let has_shape = false
@@ -312,6 +319,24 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
             i += 1
             if i >= args.len() { fail lighter.LighterError { msg: "missing value for --mask" } }
             mask_in = args[i].clone()
+        } else if flag == "--emissive" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --emissive" } }
+            emissive_in = args[i].clone()
+        } else if flag == "--auto-emissive" {
+            auto_emissive = true
+        } else if flag == "--threshold" || flag == "--emissive-threshold" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for $flag" } }
+            emissive_threshold = parse_f64_arg(args[i], flag)?
+        } else if flag == "--halo" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --halo" } }
+            emissive_halo = parse_f64_arg(args[i], "--halo")?
+        } else if flag == "--emissive-strength" {
+            i += 1
+            if i >= args.len() { fail lighter.LighterError { msg: "missing value for --emissive-strength" } }
+            emissive_strength = parse_f64_arg(args[i], "--emissive-strength")?
         } else if flag == "--hints" {
             i += 1
             if i >= args.len() { fail lighter.LighterError { msg: "missing value for --hints" } }
@@ -498,6 +523,25 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
         return
     }
 
+    if cmd == "emissive" {
+        if out_path.is_empty() { fail lighter.LighterError { msg: "missing -o <out.png>" } }
+        let e_opts = lighter.EmissiveOptions {
+            threshold: emissive_threshold
+            halo: emissive_halo
+            hide_bg
+            bg_r
+            bg_g
+            bg_b
+        }
+        let out_e = lighter.generate_emissive_mask(albedo, e_opts)?
+        if !hints_path.is_empty() {
+            let hints = load_hints(hints_path)?
+            lighter.apply_emissive_hints(mut out_e, hints.emissive_groups.view_of())?
+        }
+        save_png(out_path, out_e)?
+        return
+    }
+
     if cmd == "delight" {
         if out_path.is_empty() { fail lighter.LighterError { msg: "missing -o <out.png>" } }
         let normals = if !normal_in.is_empty() {
@@ -505,7 +549,17 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
         } else {
             lighter.generate_normal_map(albedo, n_opts)?
         }
-        let prep = lighter.prepare_lighting(albedo, .Some(normals), .None)?
+        let em_opt: Option<lighter.PixelBuffer> = if !emissive_in.is_empty() {
+            .Some(load_png(emissive_in)?)
+        } else if auto_emissive {
+            .Some(lighter.generate_emissive_mask(
+                albedo,
+                lighter.EmissiveOptions { threshold: emissive_threshold, halo: emissive_halo, hide_bg, bg_r, bg_g, bg_b },
+            )?)
+        } else {
+            .None
+        }
+        let prep = lighter.prepare_lighting_full(albedo, .Some(normals), .None, em_opt)?
         let use_angle = if has_delight_angle && !delight_auto {
             delight_angle
         } else {
@@ -543,6 +597,16 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
         } else {
             .None
         }
+        let em_opt: Option<lighter.PixelBuffer> = if !emissive_in.is_empty() {
+            .Some(load_png(emissive_in)?)
+        } else if auto_emissive {
+            .Some(lighter.generate_emissive_mask(
+                albedo,
+                lighter.EmissiveOptions { threshold: emissive_threshold, halo: emissive_halo, hide_bg, bg_r, bg_g, bg_b },
+            )?)
+        } else {
+            .None
+        }
         let d_angle = delight_angle
         let d_on = has_delight_angle
         if delight_auto {
@@ -567,8 +631,9 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
             has_delight: d_on
             delight_angle: d_angle
             delight_influence: if d_on { delight_influence } else { 0.0 }
+            emissive_strength
         }
-        let out_r = lighter.render_lighting(albedo, normals_opt, l_opts, mask_opt)?
+        let out_r = lighter.render_lighting_full(albedo, normals_opt, l_opts, mask_opt, em_opt)?
         save_png(out_path, out_r)?
         return
     }
@@ -588,11 +653,29 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
         let geom = lighter.generate_normal_geometry(albedo, n_opts)?
         let out_n = geom.normal_map
         let out_m = lighter.generate_light_mask(albedo, m_opts)?
+        let has_em_in = !emissive_in.is_empty() || auto_emissive
+        let out_e = if !emissive_in.is_empty() {
+            load_png(emissive_in)?
+        } else if auto_emissive {
+            lighter.generate_emissive_mask(
+                albedo,
+                lighter.EmissiveOptions { threshold: emissive_threshold, halo: emissive_halo, hide_bg, bg_r, bg_g, bg_b },
+            )?
+        } else {
+            lighter.blank_emissive_mask(albedo)?
+        }
+        let had_em_hints = false
         if !hints_path.is_empty() {
             let hints = load_hints(hints_path)?
             lighter.apply_normal_hints(mut out_n, hints.normal_groups.view_of(), n_opts.normal_strength, invert_y)?
             lighter.apply_mask_hints(mut out_m, hints.mask_groups.view_of())?
+            if hints.emissive_groups.len() > 0 {
+                lighter.apply_emissive_hints(mut out_e, hints.emissive_groups.view_of())?
+                had_em_hints = true
+            }
         }
+        let use_emissive = has_em_in || had_em_hints
+        let emissive_p = if use_emissive { std.path.join(dir, "${base_stem}_emissive.png") } else { "" }
 
         let detected = geom.painted_light.is_some()
         let est_angle = match geom.painted_light {
@@ -604,10 +687,16 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
             .None => 0.0
         }
 
-        let prep = lighter.prepare_lighting(
+        let em_prep_opt: Option<lighter.PixelBuffer> = if use_emissive {
+            .Some(lighter.PixelBuffer { width: out_e.width, height: out_e.height, data: out_e.data.clone() })
+        } else {
+            .None
+        }
+        let prep = lighter.prepare_lighting_full(
             albedo,
             .Some(lighter.PixelBuffer { width: out_n.width, height: out_n.height, data: out_n.data.clone() }),
             .Some(lighter.PixelBuffer { width: out_m.width, height: out_m.height, data: out_m.data.clone() }),
+            em_prep_opt,
         )?
         let out_d = lighter.remove_painted_light(
             prep,
@@ -632,11 +721,15 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
             has_delight: detected
             delight_angle: est_angle
             delight_influence: if detected { 100.0 } else { 0.0 }
+            emissive_strength
         }
         let out_prev = lighter.render_prepared_lighting(prep, preview_opts)
 
         save_png(normal_p, out_n)?
         save_png(mask_p, out_m)?
+        if use_emissive {
+            save_png(emissive_p, out_e)?
+        }
         save_png(delit_p, out_d)?
         save_png(preview_p, out_prev)?
 
@@ -651,6 +744,7 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, u
             painted_light_fit: est_fit
             normal_path: normal_p
             mask_path: mask_p
+            emissive_path: emissive_p
             delit_path: delit_p
             preview_path: preview_p
         }
